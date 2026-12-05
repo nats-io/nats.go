@@ -27,6 +27,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go/internal/parser"
@@ -125,6 +126,7 @@ var (
 	ErrObjectNotFound       = errors.New("nats: object not found")
 	ErrInvalidStoreName     = errors.New("nats: invalid object-store name")
 	ErrDigestMismatch       = errors.New("nats: received a corrupt object, digests do not match")
+	ErrObjectChanged        = errors.New("nats: object was changed or deleted during the read")
 	ErrInvalidDigestFormat  = errors.New("nats: object digest hash has invalid format")
 	ErrNoObjectsFound       = errors.New("nats: no objects found")
 	ErrObjectAlreadyExists  = errors.New("nats: an object already exists with that name")
@@ -563,6 +565,8 @@ type objResult struct {
 	ctx         context.Context
 	digest      hash.Hash
 	readTimeout time.Duration
+	// stop ends the goroutine watching the chunks of a read.
+	stop func()
 }
 
 func (info *ObjectInfo) isLink() bool {
@@ -654,16 +658,38 @@ func (obs *obs) Get(name string, opts ...GetObjectOpt) (ObjectResult, error) {
 	pr, pw := net.Pipe()
 	result.r = pr
 
+	// A Put or Delete of the same name purges the chunks being read. The
+	// consumer then has nothing left to deliver, so the read would wait
+	// until it times out. Track activity so a stall can be detected.
+	var inHandler atomic.Bool
+	activity := make(chan struct{}, 1)
+	finished := make(chan struct{})
+	var finishOnce sync.Once
+	finish := func() { finishOnce.Do(func() { close(finished) }) }
+	result.stop = finish
+	signal := func() {
+		select {
+		case activity <- struct{}{}:
+		default:
+		}
+	}
+
 	gotErr := func(m *Msg, err error) {
+		finish()
+		result.setErr(err)
 		pw.Close()
 		m.Sub.Unsubscribe()
-		result.setErr(err)
 	}
 
 	// For calculating sum256
 	result.digest = sha256.New()
 
 	processChunk := func(m *Msg) {
+		inHandler.Store(true)
+		defer func() {
+			inHandler.Store(false)
+			signal()
+		}()
 		var err error
 		if ctx != nil {
 			select {
@@ -701,6 +727,7 @@ func (obs *obs) Get(name string, opts ...GetObjectOpt) (ObjectResult, error) {
 
 		// Check if we are done.
 		if tokens[parser.AckNumPendingTokenPos] == objNoPending {
+			finish()
 			pw.Close()
 			m.Sub.Unsubscribe()
 		}
@@ -712,12 +739,74 @@ func (obs *obs) Get(name string, opts ...GetObjectOpt) (ObjectResult, error) {
 		OrderedConsumer(),
 		BindStream(streamName),
 	}
-	_, err = obs.js.Subscribe(chunkSubj, processChunk, subscribeOpts...)
+	sub, err := obs.js.Subscribe(chunkSubj, processChunk, subscribeOpts...)
 	if err != nil {
 		return nil, err
 	}
 
+	go obs.watchChunks(ctx, streamName, chunkSubj, sub, result, pw, &inHandler, activity, finished)
+
 	return result, nil
+}
+
+// objGetStallCheckInterval is how long a Get waits without receiving a
+// chunk before it checks whether its chunks are still in the stream.
+const objGetStallCheckInterval = time.Second
+
+// watchChunks fails a read with ErrObjectChanged when no chunk has arrived
+// for a while and the object's chunks are no longer in the stream, because
+// a Put or Delete of the same name purged them.
+func (obs *obs) watchChunks(ctx context.Context, streamName, chunkSubj string, sub *Subscription, result *objResult, pw net.Conn, inHandler *atomic.Bool, activity, finished <-chan struct{}) {
+	var done <-chan struct{}
+	infoOpts := []JSOpt{&StreamInfoRequest{SubjectsFilter: chunkSubj}}
+	if ctx != nil {
+		done = ctx.Done()
+		infoOpts = append(infoOpts, Context(ctx))
+	}
+	t := time.NewTimer(objGetStallCheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-finished:
+			return
+		case <-done:
+			return
+		case <-activity:
+			t.Reset(objGetStallCheckInterval)
+			continue
+		case <-t.C:
+		}
+		t.Reset(objGetStallCheckInterval)
+
+		// Chunks are being processed or are queued for the handler.
+		if inHandler.Load() {
+			continue
+		}
+		pending, _, err := sub.Pending()
+		if err != nil {
+			// The subscription is closed.
+			return
+		}
+		if pending > 0 {
+			continue
+		}
+		info, err := obs.js.StreamInfo(streamName, infoOpts...)
+		if err != nil {
+			continue
+		}
+		if info.State.Subjects[chunkSubj] > 0 {
+			continue
+		}
+		select {
+		case <-finished:
+			return
+		default:
+		}
+		result.setErr(ErrObjectChanged)
+		pw.Close()
+		sub.Unsubscribe()
+		return
+	}
 }
 
 // Delete will delete the object.
@@ -1330,6 +1419,10 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 		// Make sure the digest matches.
 		o.Lock()
 		defer o.Unlock()
+		// The pipe was closed because the read failed.
+		if o.err != nil {
+			return 0, o.err
+		}
 		sha := o.digest.Sum(nil)
 		rsha, decodeErr := DecodeObjectDigest(o.info.Digest)
 		if decodeErr != nil {
@@ -1348,16 +1441,23 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 func (o *objResult) Close() error {
 	o.Lock()
 	defer o.Unlock()
+	if o.stop != nil {
+		o.stop()
+	}
 	if o.r == nil {
 		return nil
 	}
 	return o.r.Close()
 }
 
+// setErr records the error that failed the read. The first error is kept:
+// closing the pipe makes a chunk handler still in flight fail too.
 func (o *objResult) setErr(err error) {
 	o.Lock()
 	defer o.Unlock()
-	o.err = err
+	if o.err == nil {
+		o.err = err
+	}
 }
 
 func (o *objResult) Info() (*ObjectInfo, error) {

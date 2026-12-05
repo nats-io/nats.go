@@ -473,6 +473,10 @@ var (
 	// ErrDigestMismatch is returned when the digests of an object do not match.
 	ErrDigestMismatch JetStreamError = &jsError{message: "received a corrupt object, digests do not match"}
 
+	// ErrObjectChanged is returned when reading an object whose chunks were
+	// purged during the read, because the object was replaced or deleted.
+	ErrObjectChanged JetStreamError = &jsError{message: "object was changed or deleted during the read"}
+
 	// ErrInvalidDigestFormat is returned when the digest hash of an object has
 	// an invalid format.
 	ErrInvalidDigestFormat JetStreamError = &jsError{message: "object digest hash has invalid format"}
