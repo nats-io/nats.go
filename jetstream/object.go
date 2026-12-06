@@ -764,6 +764,17 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 		}
 	}
 
+	// Wait for the chunks to be stored, since the meta rolls up the previous version.
+	select {
+	case <-pubJS.PublishAsyncComplete():
+		if err := getErr(); err != nil {
+			purgePartial()
+			return nil, err
+		}
+	case <-ctx.Done():
+		return nil, nats.ErrTimeout
+	}
+
 	// Prepare the meta message
 	metaSubj := fmt.Sprintf(objMetaPreTmpl, obs.name, encodeName(meta.Name))
 	mm := nats.NewMsg(metaSubj)
