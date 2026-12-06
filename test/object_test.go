@@ -1088,6 +1088,37 @@ func TestObjectMaxBytes(t *testing.T) {
 	})
 }
 
+func TestObjectPutRefusedLastChunkKeepsPreviousVersion(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		expectOk(t, err)
+
+		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS", MaxBytes: 1 << 20})
+		expectOk(t, err)
+
+		first := bytes.Repeat([]byte("1"), 300<<10)
+		firstInfo, err := obs.PutBytes("A", first)
+		expectOk(t, err)
+
+		// 6 chunks: the first 5 fit into MaxBytes, the last one is refused.
+		_, err = obs.PutBytes("A", bytes.Repeat([]byte("2"), 768<<10))
+		if err == nil {
+			t.Fatalf("Expected an error when the last chunk is refused")
+		}
+
+		info, err := obs.GetInfo("A")
+		expectOk(t, err)
+		if info.NUID != firstInfo.NUID {
+			t.Fatalf("Expected the previous version %q to stay; got %q", firstInfo.NUID, info.NUID)
+		}
+		data, err := obs.GetBytes("A")
+		expectOk(t, err)
+		if !bytes.Equal(data, first) {
+			t.Fatalf("Expected the previous version's data")
+		}
+	})
+}
+
 func TestListObjectStores(t *testing.T) {
 	tests := []struct {
 		name       string
