@@ -468,6 +468,19 @@ func (obs *obs) Put(meta *ObjectMeta, r io.Reader, opts ...ObjectOpt) (*ObjectIn
 		}
 	}
 
+	// Wait for the chunks to be stored, since the meta rolls up the previous version.
+	select {
+	case <-jetStream.PublishAsyncComplete():
+		if err := getErr(); err != nil {
+			if purgeErr := purgePartial(); purgeErr != nil {
+				return nil, errors.Join(err, purgeErr)
+			}
+			return nil, err
+		}
+	case <-time.After(obs.js.opts.wait):
+		return nil, ErrTimeout
+	}
+
 	// Prepare the meta message
 	metaSubj := fmt.Sprintf(objMetaPreTmpl, obs.name, encodeName(meta.Name))
 	mm := NewMsg(metaSubj)
