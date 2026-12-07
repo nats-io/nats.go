@@ -120,3 +120,94 @@ func TestKeyValueSnapshotInterrupted(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyValuePurgeDeletesInterrupted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+		{"connection closed", jetstream.ErrKeyWatcherClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "PURGE"})
+				expectOk(t, err)
+				_, err = kv.PutString(ctx, "alive", "value")
+				expectOk(t, err)
+				_, err = kv.PutString(ctx, "gone", "value")
+				expectOk(t, err)
+				expectOk(t, kv.Delete(ctx, "gone"))
+
+				// Drop the delete marker, the final delivery, to leave the
+				// watcher without the initial-values marker.
+				last := make(chan struct{}, 1)
+				nc.AddMsgFilter("$KV.PURGE.gone", func(m *nats.Msg) *nats.Msg {
+					meta, err := m.Metadata()
+					if err == nil && meta.NumPending == 0 {
+						select {
+						case last <- struct{}{}:
+						default:
+						}
+						return nil
+					}
+					return m
+				})
+				defer nc.RemoveMsgFilter("$KV.PURGE.gone")
+
+				timeout := 5 * time.Second
+				if tc.err == context.DeadlineExceeded {
+					timeout = time.Second
+				}
+				purgeCtx, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+
+				waiting := make(chan bool, 1)
+				go func() {
+					select {
+					case <-last:
+					case <-purgeCtx.Done():
+						waiting <- false
+						return
+					}
+					delivered := make(chan struct{})
+					if nc.Barrier(func() { close(delivered) }) != nil {
+						waiting <- false
+						return
+					}
+					select {
+					case <-delivered:
+					case <-purgeCtx.Done():
+						waiting <- false
+						return
+					}
+					waiting <- true
+					switch tc.err {
+					case context.Canceled:
+						cancel()
+					case jetstream.ErrKeyWatcherClosed:
+						nc.Close()
+					}
+				}()
+
+				err = kv.PurgeDeletes(purgeCtx, jetstream.DeleteMarkersOlderThan(-1))
+				expectErr(t, err, tc.err)
+				if !<-waiting {
+					t.Fatal("Watcher did not receive the initial entries before interruption")
+				}
+				if tc.err == jetstream.ErrKeyWatcherClosed {
+					return
+				}
+				// The delete marker was never seen, so it must still be there.
+				nc.RemoveMsgFilter("$KV.PURGE.gone")
+				entries, err := kv.History(ctx, "gone")
+				expectOk(t, err)
+				if op := entries[len(entries)-1].Operation(); op != jetstream.KeyValueDelete {
+					t.Fatalf("Expected the delete marker to remain; got %v", op)
+				}
+			})
+		})
+	}
+}
