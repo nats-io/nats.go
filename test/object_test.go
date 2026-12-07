@@ -1467,3 +1467,49 @@ func TestObjectCloseUnblocksRead(t *testing.T) {
 		}
 	})
 }
+
+func TestObjectReadTimeoutReturnsErrTimeout(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(50 * time.Millisecond))
+		expectOk(t, err)
+
+		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS_TIMEOUT"})
+		expectOk(t, err)
+
+		_, err = obs.PutString("A", "abc")
+		expectOk(t, err)
+
+		expectOk(t, js.PurgeStream("OBJ_OBJS_TIMEOUT", &nats.StreamPurgeRequest{Subject: "$O.OBJS_TIMEOUT.C.>"}))
+
+		_, gerr := obs.GetBytes("A")
+		if !errors.Is(gerr, nats.ErrTimeout) {
+			t.Fatalf("expected nats.ErrTimeout without context, got %v (%T)", gerr, gerr)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, gerr = obs.GetBytes("A", nats.Context(ctx))
+		if !errors.Is(gerr, nats.ErrTimeout) {
+			t.Fatalf("expected nats.ErrTimeout with deadline-free context after MaxWait, got %v (%T)", gerr, gerr)
+		}
+
+		res, err := obs.Get("A", nats.Context(ctx))
+		expectOk(t, err)
+		defer res.Close()
+
+		cancel()
+		_, err = res.Read(make([]byte, 64))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after cancel, got %v", err)
+		}
+
+		for i := 0; i < 10; i++ {
+			dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			_, gerr := obs.GetBytes("A", nats.Context(dctx))
+			dcancel()
+			if !errors.Is(gerr, nats.ErrTimeout) {
+				t.Fatalf("iteration %d: expected nats.ErrTimeout, got %v (%T)", i, gerr, gerr)
+			}
+		}
+	})
+}
