@@ -2514,6 +2514,293 @@ func TestClosedHandlerSetAfterAsyncSubClosed(t *testing.T) {
 	}
 }
 
+func TestConnectHandlesServerPing(t *testing.T) {
+	tests := []struct {
+		name  string
+		reply string
+		err   error
+	}{
+		{"pong", pongProto, nil},
+		{"auth error", "-ERR 'Authorization Violation'\r\n", ErrAuthorization},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			defer l.Close()
+
+			const timeout = 2 * time.Second
+			errCh := make(chan error, 1)
+			done := make(chan struct{})
+			defer close(done)
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := conn.Write([]byte("INFO {\"server_id\":\"foobar\"}\r\n")); err != nil {
+					errCh <- err
+					return
+				}
+				br := bufio.NewReader(conn)
+				if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					errCh <- fmt.Errorf("expected CONNECT, got %q (%v)", line, err)
+					return
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != pingProto {
+					errCh <- fmt.Errorf("expected PING, got %q (%v)", line, err)
+					return
+				}
+				// Send the server's PING before replying to the client.
+				if _, err := conn.Write([]byte(pingProto)); err != nil {
+					errCh <- err
+					return
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != pongProto {
+					errCh <- fmt.Errorf("expected PONG, got %q (%v)", line, err)
+					return
+				}
+				_, err = conn.Write([]byte(test.reply))
+				errCh <- err
+				<-done
+			}()
+
+			nc, err := Connect(l.Addr().String(), NoReconnect(), Timeout(timeout))
+			if nc != nil {
+				defer nc.Close()
+			}
+			if !errors.Is(err, test.err) {
+				t.Fatalf("Expected %v, got %v", test.err, err)
+			}
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(timeout):
+				t.Fatal("Timed out waiting for server")
+			}
+		})
+	}
+}
+
+type pongFailDialer struct {
+	writeErr error
+	pongCnt  atomic.Int32
+}
+
+func (d *pongFailDialer) Dial(network, address string) (net.Conn, error) {
+	c, err := net.Dial(network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &pongFailConn{Conn: c, dialer: d}, nil
+}
+
+type pongFailConn struct {
+	net.Conn
+	dialer *pongFailDialer
+}
+
+func (c *pongFailConn) Write(b []byte) (int, error) {
+	if string(b) == pongProto {
+		c.dialer.pongCnt.Add(1)
+		return 0, c.dialer.writeErr
+	}
+	return c.Conn.Write(b)
+}
+
+func TestConnectHandlesServerPingWriteError(t *testing.T) {
+	writeErr := errors.New("write pong failed")
+	tests := []struct {
+		name       string
+		serverData string
+		err        error
+	}{
+		{"ping then auth error", pingProto + "-ERR 'Authorization Violation'\r\n", ErrAuthorization},
+		{"multiple pings then auth error", pingProto + pingProto + "-ERR 'Authorization Violation'\r\n", ErrAuthorization},
+		{"ping then eof", pingProto, writeErr},
+		{"ping then pong", pingProto + pongProto, writeErr},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			defer l.Close()
+
+			const timeout = 2 * time.Second
+			errCh := make(chan error, 1)
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := conn.Write([]byte("INFO {\"server_id\":\"foobar\"}\r\n")); err != nil {
+					errCh <- err
+					return
+				}
+				br := bufio.NewReader(conn)
+				if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					errCh <- fmt.Errorf("expected CONNECT, got %q (%v)", line, err)
+					return
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != pingProto {
+					errCh <- fmt.Errorf("expected PING, got %q (%v)", line, err)
+					return
+				}
+				// Send PING and the follow-up reply, then close without waiting for PONG.
+				_, err = conn.Write([]byte(test.serverData))
+				errCh <- err
+			}()
+
+			dialer := &pongFailDialer{writeErr: writeErr}
+			nc, err := Connect(l.Addr().String(), NoReconnect(), Timeout(timeout), SetCustomDialer(dialer))
+			if nc != nil {
+				defer nc.Close()
+			}
+			if !errors.Is(err, test.err) {
+				t.Fatalf("Expected %v, got %v", test.err, err)
+			}
+			if got := dialer.pongCnt.Load(); got != 1 {
+				t.Fatalf("Expected 1 PONG write attempt, got %d", got)
+			}
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(timeout):
+				t.Fatal("Timed out waiting for server")
+			}
+		})
+	}
+}
+
+func TestConnectHandlesServerPingTimeout(t *testing.T) {
+	tests := []struct {
+		name     string
+		repeated bool
+	}{
+		{"ping then silence", false},
+		{"repeated pings", true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			defer l.Close()
+
+			const timeout = 150 * time.Millisecond
+			errCh := make(chan error, 1)
+			done := make(chan struct{})
+			serverDone := make(chan struct{})
+			go func() {
+				defer close(serverDone)
+				conn, err := l.Accept()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := conn.Write([]byte("INFO {\"server_id\":\"foobar\"}\r\n")); err != nil {
+					errCh <- err
+					return
+				}
+				br := bufio.NewReader(conn)
+				if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					errCh <- fmt.Errorf("expected CONNECT, got %q (%v)", line, err)
+					return
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != pingProto {
+					errCh <- fmt.Errorf("expected PING, got %q (%v)", line, err)
+					return
+				}
+
+				if !test.repeated {
+					// Send a server PING, verify the client's PONG, then never reply to CONNECT.
+					if _, err := conn.Write([]byte(pingProto)); err != nil {
+						errCh <- err
+						return
+					}
+					if line, err := br.ReadString('\n'); err != nil || line != pongProto {
+						errCh <- fmt.Errorf("expected PONG, got %q (%v)", line, err)
+						return
+					}
+					errCh <- nil
+					<-done
+					return
+				}
+
+				// Keep sending PINGs without ever sending a CONNECT reply.
+				pongs := 0
+				for {
+					if _, err := conn.Write([]byte(pingProto)); err != nil {
+						break
+					}
+					line, err := br.ReadString('\n')
+					if err != nil {
+						break
+					}
+					if line != pongProto {
+						errCh <- fmt.Errorf("expected PONG, got %q", line)
+						return
+					}
+					pongs++
+					if pongs >= 2 {
+						select {
+						case <-done:
+							errCh <- nil
+							return
+						case <-time.After(10 * time.Millisecond):
+						}
+					}
+				}
+				if pongs < 2 {
+					errCh <- fmt.Errorf("expected at least 2 PONG replies, got %d", pongs)
+					return
+				}
+				errCh <- nil
+			}()
+
+			nc, err := Connect(l.Addr().String(), NoReconnect(), Timeout(timeout))
+			close(done)
+			if nc != nil {
+				nc.Close()
+			}
+			<-serverDone
+
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Expected %v, got %v", os.ErrDeadlineExceeded, err)
+			}
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestParseInt64Overflow(t *testing.T) {
 	// Subscription IDs are parsed into int64 and callers use -1 as the error
 	// sentinel, so anything above MaxInt64 must be rejected before it wraps.

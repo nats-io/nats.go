@@ -3373,7 +3373,7 @@ func (nc *Conn) sendConnect() error {
 	// we would need to transfer the excess read data to the readLoop.
 	// Since in normal situations we just are looking for a PONG\r\n,
 	// reading byte-by-byte here is ok.
-	proto, err := nc.readProto()
+	proto, err := nc.readConnectReply()
 	if err != nil {
 		if !nc.initc {
 			if asyncErrorCB := nc.Opts.AsyncErrorCB; asyncErrorCB != nil {
@@ -3386,7 +3386,7 @@ func (nc *Conn) sendConnect() error {
 	// If opts.Verbose is set, handle +OK
 	if nc.Opts.Verbose && proto == okProto {
 		// Read the rest now...
-		proto, err = nc.readProto()
+		proto, err = nc.readConnectReply()
 		if err != nil {
 			if !nc.initc {
 				if asyncErrorCB := nc.Opts.AsyncErrorCB; asyncErrorCB != nil {
@@ -3461,6 +3461,37 @@ func (nc *Conn) readPostPongInfo() error {
 			}
 		default:
 			return fmt.Errorf("nats: expected '%s', got '%s'", _INFO_OP_, strings.TrimRight(proto, "\r\n"))
+		}
+	}
+}
+
+// readConnectReply answers any server PINGs while waiting for the CONNECT reply.
+func (nc *Conn) readConnectReply() (string, error) {
+	for {
+		proto, err := nc.readProto()
+		if err != nil || proto != pingProto {
+			return proto, err
+		}
+		if err := nc.bw.writeDirect(pongProto); err != nil {
+			// If the server sent PING followed by -ERR (e.g. a rejected auth
+			// callout) and closed the connection before our PONG, the -ERR
+			// may already be buffered in nc.br. Drain remaining lines so we
+			// return the server error instead of masking it with the write error.
+			for {
+				proto, rerr := nc.readProto()
+				if rerr != nil {
+					return _EMPTY_, err
+				}
+				// Skip any extra server PINGs without writing again.
+				if proto == pingProto {
+					continue
+				}
+				// Prefer the server's -ERR over the PONG write error.
+				if strings.HasPrefix(proto, _ERR_OP_) {
+					return proto, nil
+				}
+				return _EMPTY_, err
+			}
 		}
 	}
 }
