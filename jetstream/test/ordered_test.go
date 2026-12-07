@@ -1955,6 +1955,41 @@ func TestOrderedConsumerInfo(t *testing.T) {
 	})
 }
 
+func TestOrderedConsumerInfoDefaultTimeout(t *testing.T) {
+	withJSServerInstance(t, func(t *testing.T, nc *nats.Conn, _ jetstream.JetStream, inst *testservice.Instance) {
+		js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		ctx := newTesterCtx(t, 20*time.Second)
+		if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		c, err := js.OrderedConsumer(ctx, "foo", jetstream.OrderedConsumerConfig{})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		// With the server down, the request gets no response. A context
+		// without a deadline must fall back to the default timeout.
+		inst.StopServer(t, inst.Servers[0])
+
+		errs := make(chan error, 1)
+		go func() {
+			_, err := c.Info(context.Background())
+			errs <- err
+		}()
+		select {
+		case err := <-errs:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Info did not return after the default timeout")
+		}
+	})
+}
+
 func TestOrderedConsumerNextMaxWait(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx, cancel := context.WithCancel(context.Background())
