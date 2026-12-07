@@ -1827,3 +1827,45 @@ func TestStreamResetConsumerInvalidReset(t *testing.T) {
 		}
 	})
 }
+
+func TestGetMsgEmptyMessageWithStatusHeader(t *testing.T) {
+	// A stored message may have its own "Status" header and no payload. It
+	// must be returned, not taken for a status response from the server.
+	for _, direct := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow direct %v", direct), func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}, AllowDirect: direct})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				m := nats.NewMsg("FOO")
+				m.Header.Set("Status", "active")
+				if _, err := js.PublishMsg(ctx, m); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				check := func(t *testing.T, msg *jetstream.RawStreamMsg, err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+					if msg.Sequence != 1 || msg.Subject != "FOO" {
+						t.Fatalf("Expected message 1 on FOO; got %d on %q", msg.Sequence, msg.Subject)
+					}
+					if got := msg.Header.Get("Status"); got != "active" {
+						t.Fatalf("Expected Status header %q; got %q", "active", got)
+					}
+				}
+				msg, err := s.GetMsg(ctx, 1)
+				check(t, msg, err)
+				msg, err = s.GetLastMsgForSubject(ctx, "FOO")
+				check(t, msg, err)
+
+				// A missing message is still reported as such.
+				if _, err := s.GetMsg(ctx, 2); !errors.Is(err, jetstream.ErrMsgNotFound) {
+					t.Fatalf("Expected error: %v; got: %v", jetstream.ErrMsgNotFound, err)
+				}
+			})
+		})
+	}
+}

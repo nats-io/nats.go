@@ -4658,3 +4658,95 @@ func TestPullConsumerBatchHandledBeforePullRequestReturns(t *testing.T) {
 		})
 	}
 }
+
+func TestPullConsumerEmptyMessageWithStatusHeader(t *testing.T) {
+	// A stream message may have its own "Status" header and no payload. It
+	// must be delivered, not taken for a status message from the server.
+	for _, test := range []struct {
+		name string
+		next func(*testing.T, jetstream.Consumer) (jetstream.Msg, error)
+	}{
+		{"fetch", func(t *testing.T, c jetstream.Consumer) (jetstream.Msg, error) {
+			batch, err := c.Fetch(1, jetstream.FetchMaxWait(2*time.Second))
+			if err != nil {
+				return nil, err
+			}
+			msg := <-batch.Messages()
+			if err := batch.Error(); err != nil {
+				return nil, err
+			}
+			return msg, nil
+		}},
+		{"next", func(t *testing.T, c jetstream.Consumer) (jetstream.Msg, error) {
+			return c.Next(jetstream.FetchMaxWait(2 * time.Second))
+		}},
+		{"messages", func(t *testing.T, c jetstream.Consumer) (jetstream.Msg, error) {
+			it, err := c.Messages()
+			if err != nil {
+				return nil, err
+			}
+			defer it.Stop()
+			return it.Next(jetstream.NextMaxWait(2 * time.Second))
+		}},
+		{"consume", func(t *testing.T, c jetstream.Consumer) (jetstream.Msg, error) {
+			msgs := make(chan jetstream.Msg, 1)
+			errs := make(chan error, 1)
+			cc, err := c.Consume(func(msg jetstream.Msg) {
+				msgs <- msg
+			}, jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+				select {
+				case errs <- err:
+				default:
+				}
+			}))
+			if err != nil {
+				return nil, err
+			}
+			defer cc.Stop()
+			select {
+			case msg := <-msgs:
+				return msg, nil
+			case err := <-errs:
+				return nil, err
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("timeout waiting for message")
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckExplicitPolicy})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := nats.NewMsg("FOO")
+				m.Header.Set("Status", "active")
+				if _, err := js.PublishMsg(ctx, m); err != nil {
+					t.Fatal(err)
+				}
+
+				msg, err := test.next(t, c)
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				if msg == nil {
+					t.Fatal("Expected a message; got none")
+				}
+				if got := msg.Headers().Get("Status"); got != "active" {
+					t.Fatalf("Expected Status header %q; got %q", "active", got)
+				}
+				if len(msg.Data()) != 0 {
+					t.Fatalf("Expected no payload; got %q", msg.Data())
+				}
+				if err := msg.Ack(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}

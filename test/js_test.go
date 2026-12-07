@@ -10622,3 +10622,104 @@ func TestJetStreamOrderedConsumerFirstMsgDroppedKeepsStartPosition(t *testing.T)
 		}
 	})
 }
+
+func TestJetStreamPullSubscribeEmptyMessageWithStatusHeader(t *testing.T) {
+	// A stream message may have its own "Status" header and no payload. It
+	// must be delivered, not taken for a status message from the server.
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO"}}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		m := nats.NewMsg("FOO")
+		m.Header.Set("Status", "active")
+		if _, err := js.PublishMsg(m); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		check := func(t *testing.T, msgs []*nats.Msg) {
+			t.Helper()
+			if len(msgs) != 1 {
+				t.Fatalf("Expected 1 message; got %d", len(msgs))
+			}
+			if got := msgs[0].Header.Get("Status"); got != "active" {
+				t.Fatalf("Expected Status header %q; got %q", "active", got)
+			}
+		}
+
+		t.Run("fetch", func(t *testing.T) {
+			sub, err := js.PullSubscribe("FOO", "fetch")
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer sub.Unsubscribe()
+			msgs, err := sub.Fetch(1, nats.MaxWait(2*time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			check(t, msgs)
+		})
+
+		t.Run("fetch batch", func(t *testing.T) {
+			sub, err := js.PullSubscribe("FOO", "batch")
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer sub.Unsubscribe()
+			batch, err := sub.FetchBatch(1, nats.MaxWait(2*time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			var msgs []*nats.Msg
+			for msg := range batch.Messages() {
+				msgs = append(msgs, msg)
+			}
+			if err := batch.Error(); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			check(t, msgs)
+		})
+	})
+}
+
+func TestJetStreamDirectGetMsgWithStatusHeader(t *testing.T) {
+	// A stored message may have its own "Status" header and no payload. It
+	// must be returned, not taken for a status response from the server.
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO"}, AllowDirect: true}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		m := nats.NewMsg("FOO")
+		m.Header.Set("Status", "active")
+		if _, err := js.PublishMsg(m); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		check := func(t *testing.T, msg *nats.RawStreamMsg, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if msg.Sequence != 1 || msg.Subject != "FOO" {
+				t.Fatalf("Expected message 1 on FOO; got %d on %q", msg.Sequence, msg.Subject)
+			}
+			if got := msg.Header.Get("Status"); got != "active" {
+				t.Fatalf("Expected Status header %q; got %q", "active", got)
+			}
+		}
+		msg, err := js.GetMsg("foo", 1, nats.DirectGet())
+		check(t, msg, err)
+		msg, err = js.GetLastMsg("foo", "FOO", nats.DirectGet())
+		check(t, msg, err)
+
+		// A missing message is still reported as such.
+		if _, err := js.GetMsg("foo", 2, nats.DirectGet()); err != nats.ErrMsgNotFound {
+			t.Fatalf("Expected error: %v; got: %v", nats.ErrMsgNotFound, err)
+		}
+	})
+}

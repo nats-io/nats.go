@@ -3070,8 +3070,11 @@ func checkMsg(msg *Msg, checkSts, isNoWait bool) (usrMsg bool, err error) {
 	// Assume user message
 	usrMsg = true
 
-	// If payload or no header, consider this a user message
-	if len(msg.Data) > 0 || len(msg.Header) == 0 {
+	// If payload or no header, consider this a user message. So is a message
+	// with a reply subject: the server sends status messages without one, but
+	// a stream message always carries its ack subject, even if it has its own
+	// "Status" header and no payload.
+	if len(msg.Data) > 0 || len(msg.Header) == 0 || msg.Reply != _EMPTY_ {
 		return
 	}
 	// Look for status header
