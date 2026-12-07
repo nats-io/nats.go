@@ -412,7 +412,10 @@ func (js *jetStream) publishMsgAsync(m *nats.Msg, retryWait time.Duration, retry
 		Header:  m.Header,
 	}
 	if err := js.conn.PublishMsg(pubMsg); err != nil {
-		js.clearPAF(id)
+		// On retry, handleAsyncReply removes the paf after handling the error.
+		if pafRetry == nil {
+			js.clearPAF(id)
+		}
 		return nil, err
 	}
 
@@ -506,6 +509,14 @@ func (js *jetStream) handleAsyncReply(m *nats.Msg) {
 				})
 				if err != nil {
 					js.publisher.Lock()
+					// A reconnect may have cleared the paf meanwhile.
+					if _, ok := js.publisher.acks[id]; !ok {
+						js.publisher.Unlock()
+						return
+					}
+					delete(js.publisher.acks, id)
+					js.maybeUnstall()
+					defer closeDchFn()()
 					js.handleAsyncErrAndUnlock(paf, err)
 				}
 			})
@@ -673,7 +684,16 @@ func (js *jetStream) clearPAF(id string) {
 	js.publisher.Lock()
 	delete(js.publisher.acks, id)
 	js.maybeUnstall()
+	// Check on anyone waiting on done status.
+	var dch chan struct{}
+	if js.publisher.doneCh != nil && len(js.publisher.acks) == 0 {
+		dch = js.publisher.doneCh
+		js.publisher.doneCh = nil
+	}
 	js.publisher.Unlock()
+	if dch != nil {
+		close(dch)
+	}
 }
 
 func (paf *pubAckFuture) Ok() <-chan *PubAck {
