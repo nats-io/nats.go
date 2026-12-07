@@ -740,8 +740,9 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 			m.Data = chunk[:n]
 			h.Write(m.Data)
 
-			// Send msg itself.
-			if _, err := pubJS.PublishMsgAsync(m); err != nil {
+			// Send msg itself. A retry would resend m after chunk was
+			// overwritten by the next read, and after later chunks.
+			if _, err := pubJS.PublishMsgAsync(m, WithRetryAttempts(0)); err != nil {
 				purgePartial()
 				return nil, err
 			}
@@ -761,6 +762,17 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 			info.Digest = GetObjectDigestValue(h)
 			break
 		}
+	}
+
+	// Wait for the chunks to be stored, since the meta rolls up the previous version.
+	select {
+	case <-pubJS.PublishAsyncComplete():
+		if err := getErr(); err != nil {
+			purgePartial()
+			return nil, err
+		}
+	case <-ctx.Done():
+		return nil, nats.ErrTimeout
 	}
 
 	// Prepare the meta message
@@ -1511,19 +1523,11 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 
 	_ = r.SetReadDeadline(readDeadline)
 	n, err = r.Read(p)
-	if err, ok := err.(net.Error); ok && err.Timeout() {
-		if ctx != nil {
-			select {
-			case <-ctx.Done():
-				if ctx.Err() == context.Canceled {
-					return 0, ctx.Err()
-				} else {
-					return 0, nats.ErrTimeout
-				}
-			default:
-				err = nil
-			}
+	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return 0, ctx.Err()
 		}
+		return 0, nats.ErrTimeout
 	}
 	if err == io.EOF {
 		// Make sure the digest matches.

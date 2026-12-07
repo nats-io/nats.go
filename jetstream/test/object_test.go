@@ -239,6 +239,83 @@ func TestGetObjectDigestMismatch(t *testing.T) {
 	})
 }
 
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestPutObjectStreamUnavailableDuringChunk(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "FOO"})
+		expectOk(t, err)
+		stream, err := js.Stream(ctx, "OBJ_FOO")
+		expectOk(t, err)
+		cfg := stream.CachedInfo().Config
+
+		// The first chunk is published while the stream is gone, so it gets
+		// no responders; the second chunk is read after the stream is back.
+		chunks := []string{"first", "second"}
+		reads := 0
+		r := readerFunc(func(p []byte) (int, error) {
+			switch reads {
+			case 0:
+				expectOk(t, js.DeleteStream(ctx, cfg.Name))
+			case 1:
+				_, err := js.CreateStream(ctx, cfg)
+				expectOk(t, err)
+			default:
+				return 0, io.EOF
+			}
+			n := copy(p, chunks[reads])
+			reads++
+			return n, nil
+		})
+
+		_, err = obs.Put(ctx, jetstream.ObjectMeta{Name: "A"}, r)
+		if err != nil {
+			_, err = obs.GetInfo(ctx, "A")
+			expectErr(t, err, jetstream.ErrObjectNotFound)
+			return
+		}
+		data, err := obs.GetBytes(ctx, "A")
+		expectOk(t, err)
+		if string(data) != "firstsecond" {
+			t.Fatalf("Expected result: 'firstsecond'; got: %q", data)
+		}
+	})
+}
+
+func TestPutObjectRefusedLastChunkKeepsPreviousVersion(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "FOO", MaxBytes: 1 << 20})
+		expectOk(t, err)
+
+		first := bytes.Repeat([]byte("1"), 300<<10)
+		firstInfo, err := obs.PutBytes(ctx, "A", first)
+		expectOk(t, err)
+
+		// 6 chunks: the first 5 fit into MaxBytes, the last one is refused.
+		_, err = obs.PutBytes(ctx, "A", bytes.Repeat([]byte("2"), 768<<10))
+		if err == nil {
+			t.Fatalf("Expected an error when the last chunk is refused")
+		}
+
+		info, err := obs.GetInfo(ctx, "A")
+		expectOk(t, err)
+		if info.NUID != firstInfo.NUID {
+			t.Fatalf("Expected the previous version %q to stay; got %q", firstInfo.NUID, info.NUID)
+		}
+		data, err := obs.GetBytes(ctx, "A")
+		expectOk(t, err)
+		if !bytes.Equal(data, first) {
+			t.Fatalf("Expected the previous version's data")
+		}
+	})
+}
+
 func TestDefaultObjectStatus(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx := newTesterCtx(t, 10*time.Second)
@@ -1735,6 +1812,31 @@ func TestObjectCloseUnblocksRead(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("Read() did not return after Close()")
+		}
+	})
+}
+
+func TestObjectReadTimeoutReturnsErrTimeout(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 30*time.Second)
+
+		obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "OBJS_TIMEOUT"})
+		expectOk(t, err)
+
+		_, err = obs.PutString(ctx, "A", "abc")
+		expectOk(t, err)
+
+		s, err := js.Stream(ctx, "OBJ_OBJS_TIMEOUT")
+		expectOk(t, err)
+		expectOk(t, s.Purge(ctx, jetstream.WithPurgeSubject("$O.OBJS_TIMEOUT.C.>")))
+
+		for i := 0; i < 10; i++ {
+			dctx, dcancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			_, gerr := obs.GetBytes(dctx, "A")
+			dcancel()
+			if !errors.Is(gerr, nats.ErrTimeout) {
+				t.Fatalf("iteration %d: expected nats.ErrTimeout, got %v (%T)", i, gerr, gerr)
+			}
 		}
 	})
 }

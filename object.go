@@ -468,6 +468,19 @@ func (obs *obs) Put(meta *ObjectMeta, r io.Reader, opts ...ObjectOpt) (*ObjectIn
 		}
 	}
 
+	// Wait for the chunks to be stored, since the meta rolls up the previous version.
+	select {
+	case <-jetStream.PublishAsyncComplete():
+		if err := getErr(); err != nil {
+			if purgeErr := purgePartial(); purgeErr != nil {
+				return nil, errors.Join(err, purgeErr)
+			}
+			return nil, err
+		}
+	case <-time.After(obs.js.opts.wait):
+		return nil, ErrTimeout
+	}
+
 	// Prepare the meta message
 	metaSubj := fmt.Sprintf(objMetaPreTmpl, obs.name, encodeName(meta.Name))
 	mm := NewMsg(metaSubj)
@@ -1307,19 +1320,11 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 
 	r.SetReadDeadline(readDeadline)
 	n, err = r.Read(p)
-	if err, ok := err.(net.Error); ok && err.Timeout() {
-		if ctx != nil {
-			select {
-			case <-ctx.Done():
-				if ctx.Err() == context.Canceled {
-					return 0, ctx.Err()
-				} else {
-					return 0, ErrTimeout
-				}
-			default:
-				err = nil
-			}
+	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return 0, ctx.Err()
 		}
+		return 0, ErrTimeout
 	}
 	if err == io.EOF {
 		// Make sure the digest matches.

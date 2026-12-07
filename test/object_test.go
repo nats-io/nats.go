@@ -1088,6 +1088,37 @@ func TestObjectMaxBytes(t *testing.T) {
 	})
 }
 
+func TestObjectPutRefusedLastChunkKeepsPreviousVersion(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		expectOk(t, err)
+
+		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS", MaxBytes: 1 << 20})
+		expectOk(t, err)
+
+		first := bytes.Repeat([]byte("1"), 300<<10)
+		firstInfo, err := obs.PutBytes("A", first)
+		expectOk(t, err)
+
+		// 6 chunks: the first 5 fit into MaxBytes, the last one is refused.
+		_, err = obs.PutBytes("A", bytes.Repeat([]byte("2"), 768<<10))
+		if err == nil {
+			t.Fatalf("Expected an error when the last chunk is refused")
+		}
+
+		info, err := obs.GetInfo("A")
+		expectOk(t, err)
+		if info.NUID != firstInfo.NUID {
+			t.Fatalf("Expected the previous version %q to stay; got %q", firstInfo.NUID, info.NUID)
+		}
+		data, err := obs.GetBytes("A")
+		expectOk(t, err)
+		if !bytes.Equal(data, first) {
+			t.Fatalf("Expected the previous version's data")
+		}
+	})
+}
+
 func TestListObjectStores(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1464,6 +1495,52 @@ func TestObjectCloseUnblocksRead(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("Read() did not return after Close()")
+		}
+	})
+}
+
+func TestObjectReadTimeoutReturnsErrTimeout(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(50 * time.Millisecond))
+		expectOk(t, err)
+
+		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS_TIMEOUT"})
+		expectOk(t, err)
+
+		_, err = obs.PutString("A", "abc")
+		expectOk(t, err)
+
+		expectOk(t, js.PurgeStream("OBJ_OBJS_TIMEOUT", &nats.StreamPurgeRequest{Subject: "$O.OBJS_TIMEOUT.C.>"}))
+
+		_, gerr := obs.GetBytes("A")
+		if !errors.Is(gerr, nats.ErrTimeout) {
+			t.Fatalf("expected nats.ErrTimeout without context, got %v (%T)", gerr, gerr)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, gerr = obs.GetBytes("A", nats.Context(ctx))
+		if !errors.Is(gerr, nats.ErrTimeout) {
+			t.Fatalf("expected nats.ErrTimeout with deadline-free context after MaxWait, got %v (%T)", gerr, gerr)
+		}
+
+		res, err := obs.Get("A", nats.Context(ctx))
+		expectOk(t, err)
+		defer res.Close()
+
+		cancel()
+		_, err = res.Read(make([]byte, 64))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after cancel, got %v", err)
+		}
+
+		for i := 0; i < 10; i++ {
+			dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			_, gerr := obs.GetBytes("A", nats.Context(dctx))
+			dcancel()
+			if !errors.Is(gerr, nats.ErrTimeout) {
+				t.Fatalf("iteration %d: expected nats.ErrTimeout, got %v (%T)", i, gerr, gerr)
+			}
 		}
 	})
 }

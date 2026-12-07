@@ -2800,3 +2800,20 @@ func TestConnectHandlesServerPingTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestParseInt64Overflow(t *testing.T) {
+	// Subscription IDs are parsed into int64 and callers use -1 as the error
+	// sentinel, so anything above MaxInt64 must be rejected before it wraps.
+	for _, s := range []string{
+		"9223372036854775808",  // MaxInt64+1.
+		"18446744073709551617", // Wraps to 1 with uint64 arithmetic.
+		"999999999999999999999999999999999999",
+	} {
+		if got := parseInt64([]byte(s)); got != -1 {
+			t.Errorf("parseInt64(%q) = %d, want -1", s, got)
+		}
+	}
+	if got := parseInt64([]byte("9223372036854775807")); got != math.MaxInt64 {
+		t.Errorf("MaxInt64: got %d, want %d", got, int64(math.MaxInt64))
+	}
+}
