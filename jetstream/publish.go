@@ -378,12 +378,6 @@ func (js *jetStream) publishMsgAsync(m *nats.Msg, retryWait time.Duration, retry
 				// check on anyone stalled and waiting.
 				js.maybeUnstall()
 
-				// send error to user
-				paf.err = ErrAsyncPublishTimeout
-				if paf.errCh != nil {
-					paf.errCh <- paf.err
-				}
-
 				// check on anyone one waiting on done status.
 				var dch chan struct{}
 				if js.publisher.doneCh != nil && len(js.publisher.acks) == 0 {
@@ -391,13 +385,9 @@ func (js *jetStream) publishMsgAsync(m *nats.Msg, retryWait time.Duration, retry
 					js.publisher.doneCh = nil
 				}
 
-				// call error callback if set, without holding the lock
-				// so that the handler can republish
-				cb := js.publisher.asyncPublisherOpts.aecb
-				js.publisher.Unlock()
-				if cb != nil {
-					cb(js, paf.msg, ErrAsyncPublishTimeout)
-				}
+				// send error to user and call error callback
+				// without holding the lock.
+				js.handleAsyncErrAndUnlock(paf, ErrAsyncPublishTimeout)
 				if dch != nil {
 					close(dch)
 				}

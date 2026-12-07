@@ -8915,6 +8915,57 @@ func TestPublishAsyncAckTimeout(t *testing.T) {
 	})
 }
 
+func TestPublishAsyncAckTimeoutRepublishInErrHandler(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		var once sync.Once
+		republished := make(chan error, 1)
+		js, err := nc.JetStream(
+			nats.PublishAsyncTimeout(50*time.Millisecond),
+			nats.PublishAsyncErrHandler(func(js nats.JetStream, m *nats.Msg, e error) {
+				if !errors.Is(e, nats.ErrAsyncPublishTimeout) {
+					return
+				}
+				once.Do(func() {
+					_, err := js.PublishMsgAsync(&nats.Msg{Subject: m.Subject, Data: []byte("republished")})
+					republished <- err
+				})
+			}),
+		)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		_, err = js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}, NoAck: true})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		if _, err := js.PublishAsync("FOO.A", []byte("hello")); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		select {
+		case err := <-republished:
+			if err != nil {
+				t.Fatalf("Unexpected error republishing: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Republish from error handler deadlocked")
+		}
+
+		checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+			msg, err := js.GetLastMsg("foo", "FOO.A")
+			if err != nil {
+				return err
+			}
+			if string(msg.Data) != "republished" {
+				return fmt.Errorf("expected last message %q; got %q", "republished", msg.Data)
+			}
+			return nil
+		})
+	})
+}
+
 func TestPublishAsyncClearStall(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		js, err := nc.JetStream(
