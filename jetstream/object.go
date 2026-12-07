@@ -692,13 +692,24 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 
 	defer pubJS.(*jetStream).cleanupReplySub()
 
-	purgePartial := func() {
+	purgePartial := func() error {
 		// wait until all pubs are complete or up to default timeout before attempting purge
 		select {
 		case <-pubJS.PublishAsyncComplete():
 		case <-ctx.Done():
 		}
-		_ = obs.stream.Purge(ctx, WithPurgeSubject(chunkSubj))
+		if err := obs.stream.Purge(ctx, WithPurgeSubject(chunkSubj)); err != nil {
+			return fmt.Errorf("could not cleanup bucket after erroneous put operation: %w", err)
+		}
+		return nil
+	}
+	failPut := func(putErr error, shouldPurge bool) (*ObjectInfo, error) {
+		if shouldPurge {
+			if purgeErr := purgePartial(); purgeErr != nil {
+				return nil, errors.Join(putErr, purgeErr)
+			}
+		}
+		return nil, putErr
 	}
 
 	m, h := nats.NewMsg(chunkSubj), sha256.New()
@@ -719,8 +730,7 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 			default:
 			}
 			if err != nil {
-				purgePartial()
-				return nil, err
+				return failPut(err, true)
 			}
 		}
 
@@ -730,8 +740,7 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 
 		// Handle all non EOF errors
 		if readErr != nil && readErr != io.EOF {
-			purgePartial()
-			return nil, readErr
+			return failPut(readErr, true)
 		}
 
 		// Add chunk only if we received data
@@ -742,12 +751,10 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 
 			// Send msg itself.
 			if _, err := pubJS.PublishMsgAsync(m); err != nil {
-				purgePartial()
-				return nil, err
+				return failPut(err, true)
 			}
 			if err := getErr(); err != nil {
-				purgePartial()
-				return nil, err
+				return failPut(err, true)
 			}
 			// Update totals.
 			sent++
@@ -769,29 +776,20 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 	mm.Header.Set(MsgRollup, MsgRollupSubject)
 	mm.Data, err = json.Marshal(info)
 	if err != nil {
-		if r != nil {
-			purgePartial()
-		}
-		return nil, err
+		return failPut(err, r != nil)
 	}
 
 	// Publish the meta message.
 	_, err = pubJS.PublishMsgAsync(mm)
 	if err != nil {
-		if r != nil {
-			purgePartial()
-		}
-		return nil, err
+		return failPut(err, r != nil)
 	}
 
 	// Wait for all to be processed.
 	select {
 	case <-pubJS.PublishAsyncComplete():
 		if err := getErr(); err != nil {
-			if r != nil {
-				purgePartial()
-			}
-			return nil, err
+			return failPut(err, r != nil)
 		}
 	case <-ctx.Done():
 		return nil, nats.ErrTimeout
@@ -802,7 +800,9 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 	// Delete any original chunks.
 	if einfo != nil && !einfo.Deleted {
 		echunkSubj := fmt.Sprintf(objChunksPreTmpl, obs.name, einfo.NUID)
-		_ = obs.stream.Purge(ctx, WithPurgeSubject(echunkSubj))
+		if err := obs.stream.Purge(ctx, WithPurgeSubject(echunkSubj)); err != nil {
+			return info, fmt.Errorf("could not purge previous object chunks: %w", err)
+		}
 	}
 
 	// TODO would it be okay to do this to return the info with the correct time?
