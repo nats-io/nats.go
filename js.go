@@ -851,7 +851,21 @@ func (js *js) getPAF(id string) *pubAckFuture {
 func (js *js) clearPAF(id string) {
 	js.mu.Lock()
 	delete(js.pafs, id)
+	// Check on anyone stalled and waiting.
+	if js.stc != nil && len(js.pafs) < js.opts.maxpa {
+		close(js.stc)
+		js.stc = nil
+	}
+	// Check on anyone waiting on done status.
+	var dch chan struct{}
+	if js.dch != nil && len(js.pafs) == 0 {
+		dch = js.dch
+		js.dch = nil
+	}
 	js.mu.Unlock()
+	if dch != nil {
+		close(dch)
+	}
 }
 
 // PublishAsyncPending returns how many PubAckFutures are pending.
@@ -943,6 +957,14 @@ func (js *js) handleAsyncReply(m *Msg) {
 				}))
 				if err != nil {
 					js.mu.Lock()
+					// A reconnect may have cleared the paf meanwhile.
+					if _, ok := js.pafs[id]; !ok {
+						js.mu.Unlock()
+						return
+					}
+					delete(js.pafs, id)
+					closeStc()
+					defer closeDchFn()()
 					doErr(err)
 				}
 			})
@@ -1153,7 +1175,10 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 		return nil, err
 	}
 	if err := js.nc.publish(m.Subject, reply, false, hdr, m.Data); err != nil {
-		js.clearPAF(id)
+		// On retry, handleAsyncReply removes the paf after handling the error.
+		if o.pafRetry == nil {
+			js.clearPAF(id)
+		}
 		return nil, err
 	}
 
