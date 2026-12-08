@@ -625,6 +625,7 @@ func (c *orderedConsumer) getConsumerConfig() *ConsumerConfig {
 		DeliverPolicy:     DeliverByStartSequencePolicy,
 		OptStartSeq:       nextSeq,
 		AckPolicy:         AckNonePolicy,
+		ReplayPolicy:      c.cfg.ReplayPolicy,
 		InactiveThreshold: 5 * time.Minute,
 		Replicas:          1,
 		HeadersOnly:       c.cfg.HeadersOnly,
