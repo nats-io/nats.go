@@ -1100,11 +1100,11 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 		if js.opts.ackTimeout > 0 {
 			paf.timeout = time.AfterFunc(js.opts.ackTimeout, func() {
 				js.mu.Lock()
-				defer js.mu.Unlock()
 
 				if _, ok := js.pafs[id]; !ok {
 					// paf has already been resolved
 					// while waiting for the lock
+					js.mu.Unlock()
 					return
 				}
 
@@ -1117,21 +1117,27 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 					js.stc = nil
 				}
 
+				// check on anyone one waiting on done status.
+				var dch chan struct{}
+				if js.dch != nil && len(js.pafs) == 0 {
+					dch = js.dch
+					js.dch = nil
+				}
+
 				// send error to user
 				paf.err = ErrAsyncPublishTimeout
 				if paf.errCh != nil {
 					paf.errCh <- paf.err
 				}
 
-				// call error callback if set
-				if js.opts.aecb != nil {
-					js.opts.aecb(js, paf.msg, ErrAsyncPublishTimeout)
+				// call error callback if set, without holding the lock
+				cb := js.opts.aecb
+				js.mu.Unlock()
+				if cb != nil {
+					cb(js, paf.msg, ErrAsyncPublishTimeout)
 				}
-
-				// check on anyone one waiting on done status.
-				if js.dch != nil && len(js.pafs) == 0 {
-					close(js.dch)
-					js.dch = nil
+				if dch != nil {
+					close(dch)
 				}
 			})
 		}
