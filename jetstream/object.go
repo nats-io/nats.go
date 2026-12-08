@@ -27,10 +27,10 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/internal/hooks"
 	"github.com/nats-io/nats.go/internal/parser"
 	"github.com/nats-io/nuid"
 )
@@ -474,8 +474,7 @@ type (
 		ctx    context.Context
 		cancel context.CancelFunc
 		digest hash.Hash
-		// stop ends the goroutine watching the chunks of a read.
-		stop func()
+		sub    *nats.Subscription
 	}
 )
 
@@ -908,24 +907,7 @@ func (ob *obs) get(ctx context.Context, name string, cancel context.CancelFunc, 
 	pr, pw := net.Pipe()
 	result.r = pr
 
-	// A Put or Delete of the same name purges the chunks being read. The
-	// consumer then has nothing left to deliver, so the read would wait
-	// until its deadline. Track activity so a stall can be detected.
-	var inHandler atomic.Bool
-	activity := make(chan struct{}, 1)
-	finished := make(chan struct{})
-	var finishOnce sync.Once
-	finish := func() { finishOnce.Do(func() { close(finished) }) }
-	result.stop = finish
-	signal := func() {
-		select {
-		case activity <- struct{}{}:
-		default:
-		}
-	}
-
 	gotErr := func(m *nats.Msg, err error) {
-		finish()
 		result.setErr(err)
 		pw.Close()
 		m.Sub.Unsubscribe()
@@ -935,11 +917,6 @@ func (ob *obs) get(ctx context.Context, name string, cancel context.CancelFunc, 
 	result.digest = sha256.New()
 
 	processChunk := func(m *nats.Msg) {
-		inHandler.Store(true)
-		defer func() {
-			inHandler.Store(false)
-			signal()
-		}()
 		var err error
 		if ctx != nil {
 			select {
@@ -977,7 +954,6 @@ func (ob *obs) get(ctx context.Context, name string, cancel context.CancelFunc, 
 
 		// Check if we are done.
 		if tokens[parser.AckNumPendingTokenPos] == objNoPending {
-			finish()
 			pw.Close()
 			m.Sub.Unsubscribe()
 		}
@@ -990,69 +966,22 @@ func (ob *obs) get(ctx context.Context, name string, cancel context.CancelFunc, 
 		nats.Context(ctx),
 		nats.BindStream(streamName),
 	}
+	// A Put or Delete of the same name purges the chunks being read.
+	// Fail the read once the server has nothing left to deliver.
+	if opt, ok := hooks.OrderedIncomplete(func() {
+		result.setErr(ErrObjectChanged)
+		pw.Close()
+	}).(nats.SubOpt); ok {
+		subscribeOpts = append(subscribeOpts, opt)
+	}
 
 	sub, err := ob.pushJS.Subscribe(chunkSubj, processChunk, subscribeOpts...)
 	if err != nil {
 		return nil, err
 	}
-
-	go ob.watchChunks(ctx, chunkSubj, sub, result, pw, &inHandler, activity, finished)
+	result.sub = sub
 
 	return result, nil
-}
-
-// objGetStallCheckInterval is how long a Get waits without receiving a
-// chunk before it checks whether its chunks are still in the stream.
-const objGetStallCheckInterval = time.Second
-
-// watchChunks fails a read with ErrObjectChanged when no chunk has arrived
-// for a while and the object's chunks are no longer in the stream, because
-// a Put or Delete of the same name purged them.
-func (ob *obs) watchChunks(ctx context.Context, chunkSubj string, sub *nats.Subscription, result *objResult, pw net.Conn, inHandler *atomic.Bool, activity, finished <-chan struct{}) {
-	t := time.NewTimer(objGetStallCheckInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-finished:
-			return
-		case <-ctx.Done():
-			return
-		case <-activity:
-			t.Reset(objGetStallCheckInterval)
-			continue
-		case <-t.C:
-		}
-		t.Reset(objGetStallCheckInterval)
-
-		// Chunks are being processed or are queued for the handler.
-		if inHandler.Load() {
-			continue
-		}
-		pending, _, err := sub.Pending()
-		if err != nil {
-			// The subscription is closed.
-			return
-		}
-		if pending > 0 {
-			continue
-		}
-		info, err := ob.stream.Info(ctx, WithSubjectFilter(chunkSubj))
-		if err != nil {
-			continue
-		}
-		if info.State.Subjects[chunkSubj] > 0 {
-			continue
-		}
-		select {
-		case <-finished:
-			return
-		default:
-		}
-		result.setErr(ErrObjectChanged)
-		pw.Close()
-		sub.Unsubscribe()
-		return
-	}
 }
 
 // Delete will delete the object.
@@ -1640,8 +1569,8 @@ func (o *objResult) Close() error {
 	if o.cancel != nil {
 		o.cancel()
 	}
-	if o.stop != nil {
-		o.stop()
+	if o.sub != nil {
+		o.sub.Unsubscribe()
 	}
 	if o.r == nil {
 		return nil

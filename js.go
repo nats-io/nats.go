@@ -27,9 +27,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nats-io/nats.go/internal/hooks"
 	"github.com/nats-io/nats.go/internal/parser"
 	"github.com/nats-io/nuid"
 )
+
+func init() {
+	hooks.OrderedIncomplete = func(fn func()) any { return orderedIncomplete(fn) }
+}
 
 // JetStream allows persistent messaging through JetStream.
 //
@@ -1446,6 +1451,10 @@ type jsSub struct {
 	ccreq   *createConsumerRequest
 	// A reset waits for the buffer to drain, see tryResetOrderedConsumer.
 	resetPending bool
+	// Called once, then cleared, when an idle heartbeat shows that the
+	// server has nothing left to deliver although the last message still
+	// had messages pending. Used by the object store Get.
+	incomplete func()
 
 	// Heartbeats and Flow Control handling from push consumers.
 	hbc    *time.Timer
@@ -1933,6 +1942,9 @@ func (js *js) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, isSync,
 		cancel:   cancel,
 		ackNone:  o.cfg.AckPolicy == AckNonePolicy,
 		ctx:      o.ctx,
+	}
+	if o.ordered {
+		jsi.incomplete = o.incomplete
 	}
 
 	// Auto acknowledge unless manual ack is set or policy is set to AckNonePolicy
@@ -2578,10 +2590,33 @@ func (nc *Conn) checkForSequenceMismatch(msg *Msg, s *Subscription, jsi *jsSub) 
 		// handed off for delivery, so caught up means ldseq == jsi.dseq-1 and
 		// ldseq >= jsi.dseq means there is a gap.
 		s.mu.Lock()
-		if parser.ParseNum(ldseq) >= jsi.dseq {
+		ld := parser.ParseNum(ldseq)
+		if ld >= jsi.dseq {
 			s.tryResetOrderedConsumer()
+			s.mu.Unlock()
+			return
+		}
+		// Caught up and not stalled on flow control: the server has nothing
+		// left to deliver. If nothing was ever received, or the last message
+		// still had messages pending, they were removed from the stream.
+		var incomplete func()
+		if jsi.incomplete != nil && !jsi.resetPending && ld == jsi.dseq-1 &&
+			msg.Header.Get(consumerStalledHdr) == _EMPTY_ {
+			more := jsi.sseq == 0
+			if tokens, err := parser.GetMetadataFields(jsi.cmeta); err == nil {
+				more = tokens[parser.AckNumPendingTokenPos] != "0"
+			}
+			if more {
+				incomplete, jsi.incomplete = jsi.incomplete, nil
+			}
 		}
 		s.mu.Unlock()
+		if incomplete != nil {
+			go func() {
+				incomplete()
+				s.Unsubscribe()
+			}()
+		}
 		return
 	}
 
@@ -2637,6 +2672,9 @@ type subOpts struct {
 
 	// To disable calling ConsumerInfo
 	skipCInfo bool
+
+	// See jsSub.incomplete.
+	incomplete func()
 }
 
 // SkipConsumerLookup will omit looking up consumer when [Bind], [Durable]
@@ -2658,6 +2696,17 @@ func SkipConsumerLookup() SubOpt {
 func OrderedConsumer() SubOpt {
 	return subOptFn(func(opts *subOpts) error {
 		opts.ordered = true
+		return nil
+	})
+}
+
+// orderedIncomplete calls fn and then unsubscribes when an ordered
+// consumer's idle heartbeat shows that the server has nothing left to deliver
+// although the last message received still had messages pending, i.e. the
+// remaining messages were removed from the stream.
+func orderedIncomplete(fn func()) SubOpt {
+	return subOptFn(func(opts *subOpts) error {
+		opts.incomplete = fn
 		return nil
 	})
 }

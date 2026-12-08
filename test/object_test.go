@@ -1580,7 +1580,7 @@ func TestObjectGetFailsWhenChunksPurged(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			withJSServer(t, func(t *testing.T, nc *nats.Conn) {
-				js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+				js, err := nc.JetStream(nats.MaxWait(20 * time.Second))
 				expectOk(t, err)
 
 				obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS"})
@@ -1591,7 +1591,7 @@ func TestObjectGetFailsWhenChunksPurged(t *testing.T) {
 
 				var opts []nats.GetObjectOpt
 				if test.withCtx {
-					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()
 					opts = append(opts, nats.Context(ctx))
 				}
@@ -1609,7 +1609,7 @@ func TestObjectGetFailsWhenChunksPurged(t *testing.T) {
 				_, err = io.ReadAll(res)
 				elapsed := time.Since(start)
 				expectErr(t, err, nats.ErrObjectChanged)
-				if elapsed > 5*time.Second {
+				if elapsed > 10*time.Second {
 					t.Fatalf("Read failed after %v, expected it to fail promptly", elapsed)
 				}
 			})
@@ -1617,38 +1617,64 @@ func TestObjectGetFailsWhenChunksPurged(t *testing.T) {
 	}
 }
 
-// TestObjectGetMetaUpdateDuringRead checks that updating an object's
-// metadata, which keeps its chunks, does not fail a Get in progress.
-func TestObjectGetMetaUpdateDuringRead(t *testing.T) {
+func TestObjectGetSlowReader(t *testing.T) {
+	// The reader pauses longer than the idle heartbeat while the server
+	// waits on flow control (16 MiB), or after it sent the whole object (512 KiB).
+	for _, size := range []int{16 << 20, 512 << 10} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+				js, err := nc.JetStream(nats.MaxWait(20 * time.Second))
+				expectOk(t, err)
+
+				obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS"})
+				expectOk(t, err)
+
+				blob := bytes.Repeat([]byte("1"), size)
+				_, err = obs.PutBytes("A", blob)
+				expectOk(t, err)
+
+				res, err := obs.Get("A")
+				expectOk(t, err)
+				defer res.Close()
+
+				head := make([]byte, 128<<10)
+				_, err = io.ReadFull(res, head)
+				expectOk(t, err)
+
+				time.Sleep(6 * time.Second)
+
+				rest, err := io.ReadAll(res)
+				expectOk(t, err)
+				if got := len(head) + len(rest); got != len(blob) {
+					t.Fatalf("Expected %d bytes, got %d", len(blob), got)
+				}
+			})
+		})
+	}
+}
+
+func TestObjectGetChunksMissing(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
-		js, err := nc.JetStream()
+		js, err := nc.JetStream(nats.MaxWait(20 * time.Second))
 		expectOk(t, err)
 
 		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS"})
 		expectOk(t, err)
 
-		blob := bytes.Repeat([]byte("1"), 16<<20)
-		_, err = obs.PutBytes("A", blob)
+		_, err = obs.PutString("A", "abc")
 		expectOk(t, err)
+
+		expectOk(t, js.PurgeStream("OBJ_OBJS", &nats.StreamPurgeRequest{Subject: "$O.OBJS.C.>"}))
 
 		res, err := obs.Get("A")
 		expectOk(t, err)
 		defer res.Close()
 
-		head := make([]byte, 128<<10)
-		_, err = io.ReadFull(res, head)
-		expectOk(t, err)
-
-		expectOk(t, obs.UpdateMeta("A", &nats.ObjectMeta{Name: "A", Description: "updated"}))
-
-		// Pause longer than the stall check interval, so it runs while
-		// the chunks are still in the stream.
-		time.Sleep(2 * time.Second)
-
-		rest, err := io.ReadAll(res)
-		expectOk(t, err)
-		if got := len(head) + len(rest); got != len(blob) {
-			t.Fatalf("Expected %d bytes, got %d", len(blob), got)
+		start := time.Now()
+		_, err = io.ReadAll(res)
+		expectErr(t, err, nats.ErrObjectChanged)
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("Read failed after %v, expected it to fail promptly", elapsed)
 		}
 	})
 }
