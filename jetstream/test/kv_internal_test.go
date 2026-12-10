@@ -25,7 +25,7 @@ import (
 )
 
 func TestKeyValueSnapshotInterrupted(t *testing.T) {
-	for _, operation := range []string{"Keys", "History"} {
+	for _, operation := range []string{"Keys", "History", "PurgeDeletes"} {
 		for _, tc := range []struct {
 			name string
 			err  error
@@ -99,18 +99,22 @@ func TestKeyValueSnapshotInterrupted(t *testing.T) {
 						}
 					}()
 
-					if operation == "Keys" {
+					switch operation {
+					case "Keys":
 						keys, err := kv.Keys(listCtx)
 						expectErr(t, err, tc.err)
 						if keys != nil {
 							t.Fatalf("Keys returned partial results: %v", keys)
 						}
-					} else {
+					case "History":
 						entries, err := kv.History(listCtx, "last")
 						expectErr(t, err, tc.err)
 						if entries != nil {
 							t.Fatalf("History returned %d entries for an interrupted snapshot", len(entries))
 						}
+					case "PurgeDeletes":
+						err := kv.PurgeDeletes(listCtx, jetstream.DeleteMarkersOlderThan(-1))
+						expectErr(t, err, tc.err)
 					}
 					if !<-waiting {
 						t.Fatal("Watcher did not receive the initial entries before interruption")

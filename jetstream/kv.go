@@ -205,7 +205,9 @@ type (
 		// markers older than a certain duration.
 		//
 		// [PurgeDeletes] is a destructive operation and will remove all entries
-		// with delete markers from the underlying stream.
+		// with delete markers from the underlying stream. If the scan for delete
+		// markers is interrupted, PurgeDeletes purges nothing and returns the
+		// context error or [ErrKeyWatcherClosed].
 		PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error
 
 		// Status retrieves the status and configuration of a bucket.
@@ -1457,7 +1459,7 @@ func (kv *kvs) Keys(ctx context.Context, opts ...WatchOpt) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries, err := collectKVSnapshot(ctx, watcher)
+	entries, err := collectKVSnapshot(ctx, watcher, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1556,7 +1558,7 @@ func (kv *kvs) History(ctx context.Context, key string, opts ...WatchOpt) ([]Key
 	if err != nil {
 		return nil, err
 	}
-	entries, err := collectKVSnapshot(ctx, watcher)
+	entries, err := collectKVSnapshot(ctx, watcher, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1568,7 +1570,8 @@ func (kv *kvs) History(ctx context.Context, key string, opts ...WatchOpt) ([]Key
 
 // collectKVSnapshot reads through the initial-values marker and always stops
 // the watcher. An interrupted snapshot must not return partial results.
-func collectKVSnapshot(ctx context.Context, watcher KeyWatcher) ([]KeyValueEntry, error) {
+// If keep is not nil, only the entries it accepts are returned.
+func collectKVSnapshot(ctx context.Context, watcher KeyWatcher, keep func(KeyValueEntry) bool) ([]KeyValueEntry, error) {
 	defer watcher.Stop()
 	updates := watcher.Updates()
 	var entries []KeyValueEntry
@@ -1586,7 +1589,9 @@ func collectKVSnapshot(ctx context.Context, watcher KeyWatcher) ([]KeyValueEntry
 			if entry == nil {
 				return entries, nil
 			}
-			entries = append(entries, entry)
+			if keep == nil || keep(entry) {
+				entries = append(entries, entry)
+			}
 		}
 	}
 }
@@ -1612,7 +1617,6 @@ func (kv *kvs) PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error {
 	if err != nil {
 		return err
 	}
-	defer watcher.Stop()
 
 	var limit time.Time
 	olderThan := o.dmthr
@@ -1625,17 +1629,15 @@ func (kv *kvs) PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error {
 		limit = time.Now().Add(-olderThan)
 	}
 
-	var deleteMarkers []KeyValueEntry
-	for entry := range watcher.Updates() {
-		if entry == nil {
-			break
-		}
-		if op := entry.Operation(); op == KeyValueDelete || op == KeyValuePurge {
-			deleteMarkers = append(deleteMarkers, entry)
-		}
+	// This stops the watcher, so as we purge we do not have the system
+	// continually updating numPending.
+	deleteMarkers, err := collectKVSnapshot(ctx, watcher, func(entry KeyValueEntry) bool {
+		op := entry.Operation()
+		return op == KeyValueDelete || op == KeyValuePurge
+	})
+	if err != nil {
+		return err
 	}
-	// Stop watcher here so as we purge we do not have the system continually updating numPending.
-	watcher.Stop()
 
 	var b strings.Builder
 	// Do actual purges here.
