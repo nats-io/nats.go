@@ -723,6 +723,8 @@ type natsReader struct {
 	buf []byte
 	off int
 	n   int
+	// err came with the last read's data and is held until that data is consumed.
+	err error
 }
 
 type natsWriter struct {
@@ -2377,7 +2379,7 @@ func (nc *Conn) bindToNewConn() {
 	bw := nc.bw
 	bw.w, bw.conn, bw.bufs, bw.partialWriteErr = nc.newWriter(), nc.conn, nil, nil
 	br := nc.br
-	br.r, br.n, br.off = nc.conn, 0, -1
+	br.r, br.n, br.off, br.err = nc.conn, 0, -1, nil
 }
 
 func (nc *Conn) newWriter() io.Writer {
@@ -2489,8 +2491,17 @@ func (r *natsReader) Read() ([]byte, error) {
 		r.off = -1
 		return r.buf[off:r.n], nil
 	}
+	if err := r.err; err != nil {
+		r.err = nil
+		return nil, err
+	}
 	var err error
 	r.n, err = r.r.Read(r.buf)
+	// crypto/tls returns the last record's data with io.EOF when it reads the
+	// close_notify alert along with it. That data may hold the server's -ERR.
+	if r.n > 0 && err != nil {
+		r.err, err = err, nil
+	}
 	return r.buf[:r.n], err
 }
 

@@ -2610,6 +2610,107 @@ func TestUnknownProtocolOperationReconnects(t *testing.T) {
 	})
 }
 
+// closeNotifyConn, once armed, returns everything up to the server closing the
+// connection from one Read, so crypto/tls gets the last record and the
+// close_notify alert together and returns that record's data with io.EOF.
+type closeNotifyConn struct {
+	net.Conn
+	armOnConnect bool
+	armed        atomic.Bool
+	pending      []byte
+}
+
+func (c *closeNotifyConn) Write(p []byte) (int, error) {
+	// 23 is the TLS application data record type, so this is CONNECT.
+	if c.armOnConnect && len(p) > 0 && p[0] == 23 {
+		c.armed.Store(true)
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *closeNotifyConn) Read(p []byte) (int, error) {
+	if len(c.pending) > 0 {
+		n := copy(p, c.pending)
+		c.pending = c.pending[n:]
+		return n, nil
+	}
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.armed.CompareAndSwap(true, false) {
+		rest, _ := io.ReadAll(c.Conn)
+		m := copy(p[n:], rest)
+		c.pending = rest[m:]
+		n += m
+	}
+	return n, err
+}
+
+type closeNotifyDialer struct {
+	armOnConnect bool
+	conn         atomic.Pointer[closeNotifyConn]
+}
+
+func (d *closeNotifyDialer) Dial(network, address string) (net.Conn, error) {
+	c, err := net.Dial(network, address)
+	if err != nil {
+		return nil, err
+	}
+	cc := &closeNotifyConn{Conn: c, armOnConnect: d.armOnConnect}
+	d.conn.Store(cc)
+	return cc, nil
+}
+
+func TestServerErrorReadWithEOF(t *testing.T) {
+	c := newTester(t)
+	opts := append([]testservice.CreateOption{managedTLSOpts(t, testservice.TLSServerOnly())}, singleUserPassOpts(derekAuthBody())...)
+	inst := c.CreateServer(t, false, opts...)
+	t.Cleanup(func() { inst.Destroy(t) })
+	caPath, _, _ := tlsCertFiles(t, inst)
+	hostPort := hostPortFromURL(inst.Servers[0].URL)
+	tlsOpts := []nats.Option{
+		// Newer versions encrypt alerts, so crypto/tls can't spot close_notify early.
+		nats.Secure(&tls.Config{MaxVersion: tls.VersionTLS12}),
+		nats.RootCAs(caPath),
+	}
+
+	t.Run("connect", func(t *testing.T) {
+		d := &closeNotifyDialer{armOnConnect: true}
+		_, err := nats.Connect(fmt.Sprintf("tls://derek:wrong@%s", hostPort),
+			append(tlsOpts, nats.SetCustomDialer(d))...)
+		if !errors.Is(err, nats.ErrAuthorization) {
+			t.Fatalf("Expected %v, got: %v", nats.ErrAuthorization, err)
+		}
+	})
+
+	t.Run("read loop", func(t *testing.T) {
+		d := &closeNotifyDialer{}
+		closedCh := make(chan struct{})
+		nc, err := nats.Connect(fmt.Sprintf("tls://derek:porkchop@%s", hostPort),
+			append(tlsOpts,
+				nats.SetCustomDialer(d),
+				nats.ClosedHandler(func(_ *nats.Conn) { close(closedCh) }),
+			)...)
+		if err != nil {
+			t.Fatalf("Error on connect: %v", err)
+		}
+		defer nc.Close()
+
+		d.conn.Load().armed.Store(true)
+		// The server answers with -ERR 'Maximum Control Line Exceeded' and
+		// closes the connection, which closes the client too.
+		if err := nc.Publish(strings.Repeat("a", 5000), []byte("hello")); err != nil {
+			t.Fatalf("Unexpected error on publish: %v", err)
+		}
+		select {
+		case <-closedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Connection was not closed, status: %v", nc.Status())
+		}
+		if err := nc.LastError(); err == nil || !strings.Contains(err.Error(), "maximum control line exceeded") {
+			t.Fatalf("Unexpected last error: %v", err)
+		}
+	})
+}
+
 func TestNewServers(t *testing.T) {
 	c := newTester(t)
 	// Pre-create a 3-node cluster, immediately stop the third node so clients
