@@ -1840,3 +1840,96 @@ func TestObjectReadTimeoutReturnsErrTimeout(t *testing.T) {
 		}
 	})
 }
+
+// TestObjectGetFailsWhenChunksPurged is a regression test for
+// https://github.com/nats-io/nats.go/issues/2291: a Put or Delete of the
+// same name purges the chunks a Get in progress is reading. The read used
+// to wait for the purged chunks until its deadline; it must now fail
+// promptly with ErrObjectChanged.
+func TestObjectGetFailsWhenChunksPurged(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(ctx context.Context, obs jetstream.ObjectStore) error
+	}{
+		{
+			name: "put",
+			change: func(ctx context.Context, obs jetstream.ObjectStore) error {
+				_, err := obs.PutBytes(ctx, "A", bytes.Repeat([]byte("2"), 16<<20))
+				return err
+			},
+		},
+		{
+			name: "delete",
+			change: func(ctx context.Context, obs jetstream.ObjectStore) error {
+				return obs.Delete(ctx, "A")
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 30*time.Second)
+
+				obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "OBJS"})
+				expectOk(t, err)
+
+				_, err = obs.PutBytes(ctx, "A", bytes.Repeat([]byte("1"), 16<<20))
+				expectOk(t, err)
+
+				gctx := newTesterCtx(t, 10*time.Second)
+				res, err := obs.Get(gctx, "A")
+				expectOk(t, err)
+				defer res.Close()
+
+				// Start reading so the consumer is delivering chunks.
+				_, err = io.ReadFull(res, make([]byte, 128<<10))
+				expectOk(t, err)
+
+				expectOk(t, test.change(ctx, obs))
+
+				start := time.Now()
+				_, err = io.ReadAll(res)
+				elapsed := time.Since(start)
+				expectErr(t, err, jetstream.ErrObjectChanged)
+				if elapsed > 5*time.Second {
+					t.Fatalf("Read failed after %v, expected it to fail promptly", elapsed)
+				}
+			})
+		})
+	}
+}
+
+// TestObjectGetMetaUpdateDuringRead checks that updating an object's
+// metadata, which keeps its chunks, does not fail a Get in progress.
+func TestObjectGetMetaUpdateDuringRead(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 30*time.Second)
+
+		obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "OBJS"})
+		expectOk(t, err)
+
+		blob := bytes.Repeat([]byte("1"), 16<<20)
+		_, err = obs.PutBytes(ctx, "A", blob)
+		expectOk(t, err)
+
+		res, err := obs.Get(ctx, "A")
+		expectOk(t, err)
+		defer res.Close()
+
+		head := make([]byte, 128<<10)
+		_, err = io.ReadFull(res, head)
+		expectOk(t, err)
+
+		expectOk(t, obs.UpdateMeta(ctx, "A", jetstream.ObjectMeta{Name: "A", Description: "updated"}))
+
+		// Pause longer than the stall check interval, so it runs while
+		// the chunks are still in the stream.
+		time.Sleep(2 * time.Second)
+
+		rest, err := io.ReadAll(res)
+		expectOk(t, err)
+		if got := len(head) + len(rest); got != len(blob) {
+			t.Fatalf("Expected %d bytes, got %d", len(blob), got)
+		}
+	})
+}
