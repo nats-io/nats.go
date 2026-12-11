@@ -1329,14 +1329,19 @@ func (js *js) KeyValueStoreNames() <-chan string {
 	l := &streamNamesLister{js: js.listContext(fmt.Sprintf(kvSubjectsTmpl, "*"))}
 	go func() {
 		defer close(ch)
+		listed := make(map[string]struct{})
 		for l.Next() {
 			for _, name := range l.Page() {
 				if !strings.HasPrefix(name, kvBucketNamePre) {
 					continue
 				}
+				listed[name] = struct{}{}
 				ch <- strings.TrimPrefix(name, kvBucketNamePre)
 			}
 		}
+		js.keyValueMirrors(listed, func(info *StreamInfo) {
+			ch <- strings.TrimPrefix(info.Config.Name, kvBucketNamePre)
+		})
 	}()
 
 	return ch
@@ -1348,16 +1353,46 @@ func (js *js) KeyValueStores() <-chan KeyValueStatus {
 	l := &streamLister{js: js.listContext(fmt.Sprintf(kvSubjectsTmpl, "*"))}
 	go func() {
 		defer close(ch)
+		listed := make(map[string]struct{})
 		for l.Next() {
 			for _, info := range l.Page() {
 				if !strings.HasPrefix(info.Config.Name, kvBucketNamePre) {
 					continue
 				}
+				listed[info.Config.Name] = struct{}{}
 				ch <- &KeyValueBucketStatus{nfo: info, bucket: strings.TrimPrefix(info.Config.Name, kvBucketNamePre)}
 			}
 		}
+		js.keyValueMirrors(listed, func(info *StreamInfo) {
+			ch <- &KeyValueBucketStatus{nfo: info, bucket: strings.TrimPrefix(info.Config.Name, kvBucketNamePre)}
+		})
 	}()
 	return ch
+}
+
+// keyValueMirrors calls fn for each bucket that mirrors another bucket and is
+// not in listed. A mirror has no subjects of its own, so listing streams by the
+// KV subjects does not return it.
+func (js *js) keyValueMirrors(listed map[string]struct{}, fn func(*StreamInfo)) {
+	l := &streamNamesLister{js: js.listContext(_EMPTY_)}
+	for l.Next() {
+		for _, name := range l.Page() {
+			if _, ok := listed[name]; ok || !strings.HasPrefix(name, kvBucketNamePre) {
+				continue
+			}
+			info, err := js.StreamInfo(name)
+			if errors.Is(err, ErrStreamNotFound) {
+				continue
+			}
+			if err != nil {
+				return
+			}
+			if m := info.Config.Mirror; m == nil || !strings.HasPrefix(m.Name, kvBucketNamePre) {
+				continue
+			}
+			fn(info)
+		}
+	}
 }
 
 func mapStreamToKVS(js *js, info *StreamInfo) *kvs {

@@ -766,6 +766,7 @@ func (js *jetStream) KeyValueStoreNames(ctx context.Context) KeyValueNamesLister
 		if cancel != nil {
 			defer cancel()
 		}
+		listed := make(map[string]struct{})
 		for {
 			page, err := l.streamNames(ctx, streamsReq)
 			if err != nil && !errors.Is(err, ErrEndOfData) {
@@ -776,6 +777,7 @@ func (js *jetStream) KeyValueStoreNames(ctx context.Context) KeyValueNamesLister
 				if !strings.HasPrefix(name, kvBucketNamePre) {
 					continue
 				}
+				listed[name] = struct{}{}
 				select {
 				case res.kvNames <- strings.TrimPrefix(name, kvBucketNamePre):
 				case <-ctx.Done():
@@ -784,9 +786,17 @@ func (js *jetStream) KeyValueStoreNames(ctx context.Context) KeyValueNamesLister
 				}
 			}
 			if errors.Is(err, ErrEndOfData) {
-				return
+				break
 			}
 		}
+		res.err = js.keyValueMirrors(ctx, listed, func(info *StreamInfo) error {
+			select {
+			case res.kvNames <- strings.TrimPrefix(info.Config.Name, kvBucketNamePre):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
 	}()
 	return res
 }
@@ -806,6 +816,7 @@ func (js *jetStream) KeyValueStores(ctx context.Context) KeyValueLister {
 		if cancel != nil {
 			defer cancel()
 		}
+		listed := make(map[string]struct{})
 		for {
 			page, err := l.streamInfos(ctx, streamsReq)
 			if err != nil && !errors.Is(err, ErrEndOfData) {
@@ -816,6 +827,7 @@ func (js *jetStream) KeyValueStores(ctx context.Context) KeyValueLister {
 				if !strings.HasPrefix(info.Config.Name, kvBucketNamePre) {
 					continue
 				}
+				listed[info.Config.Name] = struct{}{}
 				select {
 				case res.kvs <- &KeyValueBucketStatus{info: info, bucket: strings.TrimPrefix(info.Config.Name, kvBucketNamePre)}:
 				case <-ctx.Done():
@@ -824,11 +836,54 @@ func (js *jetStream) KeyValueStores(ctx context.Context) KeyValueLister {
 				}
 			}
 			if errors.Is(err, ErrEndOfData) {
-				return
+				break
 			}
 		}
+		res.err = js.keyValueMirrors(ctx, listed, func(info *StreamInfo) error {
+			select {
+			case res.kvs <- &KeyValueBucketStatus{info: info, bucket: strings.TrimPrefix(info.Config.Name, kvBucketNamePre)}:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
 	}()
 	return res
+}
+
+// keyValueMirrors calls fn for each bucket that mirrors another bucket and is
+// not in listed. A mirror has no subjects of its own, so listing streams by the
+// KV subjects does not return it.
+func (js *jetStream) keyValueMirrors(ctx context.Context, listed map[string]struct{}, fn func(*StreamInfo) error) error {
+	l := &streamLister{js: js}
+	for {
+		page, err := l.streamNames(ctx, streamsRequest{})
+		if err != nil && !errors.Is(err, ErrEndOfData) {
+			return err
+		}
+		for _, name := range page {
+			if _, ok := listed[name]; ok || !strings.HasPrefix(name, kvBucketNamePre) {
+				continue
+			}
+			s, err := js.Stream(ctx, name)
+			if errors.Is(err, ErrStreamNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			info := s.CachedInfo()
+			if m := info.Config.Mirror; m == nil || !strings.HasPrefix(m.Name, kvBucketNamePre) {
+				continue
+			}
+			if err := fn(info); err != nil {
+				return err
+			}
+		}
+		if errors.Is(err, ErrEndOfData) {
+			return nil
+		}
+	}
 }
 
 // KeyValueBucketStatus represents status of a Bucket, implements KeyValueStatus

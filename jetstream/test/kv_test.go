@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1525,6 +1526,52 @@ func TestListKeyValueStores(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestListKeyValueStoresIncludesMirrors(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		_, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "ORIGIN"})
+		expectOk(t, err)
+		// A mirrored bucket has no subjects of its own.
+		_, err = js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket: "MIRROR",
+			Mirror: &jetstream.StreamSource{Name: "ORIGIN"},
+		})
+		expectOk(t, err)
+		// Neither of these streams is a bucket.
+		_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: "KV_FOO", Subjects: []string{"FOO.*"}})
+		expectOk(t, err)
+		_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"ORDERS.*"}})
+		expectOk(t, err)
+		_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: "KV_ORDERS", Mirror: &jetstream.StreamSource{Name: "ORDERS"}})
+		expectOk(t, err)
+
+		expected := []string{"MIRROR", "ORIGIN"}
+
+		kvNames := js.KeyValueStoreNames(ctx)
+		names := make([]string, 0)
+		for name := range kvNames.Name() {
+			names = append(names, name)
+		}
+		expectOk(t, kvNames.Error())
+		slices.Sort(names)
+		if !slices.Equal(names, expected) {
+			t.Fatalf("Expected bucket names %v, got %v", expected, names)
+		}
+
+		kvInfos := js.KeyValueStores(ctx)
+		names = names[:0]
+		for info := range kvInfos.Status() {
+			names = append(names, info.Bucket())
+		}
+		expectOk(t, kvInfos.Error())
+		slices.Sort(names)
+		if !slices.Equal(names, expected) {
+			t.Fatalf("Expected buckets %v, got %v", expected, names)
+		}
+	})
 }
 
 func TestListKeyValueStoresStopsWhenContextDone(t *testing.T) {
