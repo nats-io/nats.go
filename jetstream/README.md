@@ -16,7 +16,7 @@ This doc covers the basic usage of the `jetstream` package in `nats.go` client.
   - [Receiving messages from pull consumers](#receiving-messages-from-pull-consumers)
     - [Single fetch](#single-fetch)
     - [Continuous polling](#continuous-polling)
-      - [Using `Consume()` receive messages in a callback](#using-consume-receive-messages-in-a-callback)
+      - [Using `Consume()` to receive messages in a callback](#using-consume-to-receive-messages-in-a-callback)
       - [Using `Messages()` to iterate over incoming messages](#using-messages-to-iterate-over-incoming-messages)
     - [Receiving messages from push consumers](#receiving-messages-from-push-consumers)
 - [Publishing on stream](#publishing-on-stream)
