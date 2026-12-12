@@ -177,6 +177,8 @@ type (
 		// Keys will return all keys, filtering out any duplicates.
 		// For large datasets, this can be memory-heavy as all keys are loaded
 		// into memory. Use ListKeys for a streaming alternative.
+		// If the initial snapshot is interrupted, Keys returns the context
+		// error or [ErrKeyWatcherClosed], with no keys.
 		Keys(ctx context.Context, opts ...WatchOpt) ([]string, error)
 
 		// ListKeys will return KeyLister, allowing to retrieve all keys from
@@ -191,7 +193,8 @@ type (
 		ListKeysFiltered(ctx context.Context, filters ...string) (KeyLister, error)
 
 		// History will return all historical values for the key (up to
-		// KeyValueMaxHistory).
+		// KeyValueMaxHistory). If the initial snapshot is interrupted, History
+		// returns the context error or [ErrKeyWatcherClosed], with no entries.
 		History(ctx context.Context, key string, opts ...WatchOpt) ([]KeyValueEntry, error)
 
 		// Bucket returns the KV store name.
@@ -202,7 +205,9 @@ type (
 		// markers older than a certain duration.
 		//
 		// [PurgeDeletes] is a destructive operation and will remove all entries
-		// with delete markers from the underlying stream.
+		// with delete markers from the underlying stream. If the scan for delete
+		// markers is interrupted, PurgeDeletes purges nothing and returns the
+		// context error or [ErrKeyWatcherClosed].
 		PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error
 
 		// Status retrieves the status and configuration of a bucket.
@@ -757,6 +762,10 @@ func (js *jetStream) KeyValueStoreNames(ctx context.Context) KeyValueNamesLister
 	}
 	go func() {
 		defer close(res.kvNames)
+		ctx, cancel := js.wrapContextWithoutDeadline(ctx)
+		if cancel != nil {
+			defer cancel()
+		}
 		for {
 			page, err := l.streamNames(ctx, streamsReq)
 			if err != nil && !errors.Is(err, ErrEndOfData) {
@@ -767,7 +776,12 @@ func (js *jetStream) KeyValueStoreNames(ctx context.Context) KeyValueNamesLister
 				if !strings.HasPrefix(name, kvBucketNamePre) {
 					continue
 				}
-				res.kvNames <- strings.TrimPrefix(name, kvBucketNamePre)
+				select {
+				case res.kvNames <- strings.TrimPrefix(name, kvBucketNamePre):
+				case <-ctx.Done():
+					res.err = ctx.Err()
+					return
+				}
 			}
 			if errors.Is(err, ErrEndOfData) {
 				return
@@ -788,6 +802,10 @@ func (js *jetStream) KeyValueStores(ctx context.Context) KeyValueLister {
 	}
 	go func() {
 		defer close(res.kvs)
+		ctx, cancel := js.wrapContextWithoutDeadline(ctx)
+		if cancel != nil {
+			defer cancel()
+		}
 		for {
 			page, err := l.streamInfos(ctx, streamsReq)
 			if err != nil && !errors.Is(err, ErrEndOfData) {
@@ -798,7 +816,12 @@ func (js *jetStream) KeyValueStores(ctx context.Context) KeyValueLister {
 				if !strings.HasPrefix(info.Config.Name, kvBucketNamePre) {
 					continue
 				}
-				res.kvs <- &KeyValueBucketStatus{info: info, bucket: strings.TrimPrefix(info.Config.Name, kvBucketNamePre)}
+				select {
+				case res.kvs <- &KeyValueBucketStatus{info: info, bucket: strings.TrimPrefix(info.Config.Name, kvBucketNamePre)}:
+				case <-ctx.Done():
+					res.err = ctx.Err()
+					return
+				}
 			}
 			if errors.Is(err, ErrEndOfData) {
 				return
@@ -920,7 +943,17 @@ func searchKeyValid(key string) bool {
 	if len(key) == 0 || key[0] == '.' || key[len(key)-1] == '.' || strings.Contains(key, "..") {
 		return false
 	}
-	return validSearchKeyRe.MatchString(key)
+	if !validSearchKeyRe.MatchString(key) {
+		return false
+	}
+	// Wildcards only work as whole tokens. In a token such as "foo*" or "foo>"
+	// they are literal characters, which keys can't contain, so nothing would match.
+	for _, token := range strings.Split(key, ".") {
+		if len(token) > 1 && strings.ContainsAny(token, "*>") {
+			return false
+		}
+	}
+	return true
 }
 
 func (kv *kvs) get(ctx context.Context, key string, revision uint64) (KeyValueEntry, error) {
@@ -1222,6 +1255,9 @@ type watcher struct {
 	initDone    bool
 	initPending uint64
 	received    uint64
+	stop        chan struct{}
+	stopOnce    sync.Once
+	stopped     bool
 }
 
 // Updates returns the interior channel.
@@ -1237,6 +1273,7 @@ func (w *watcher) Stop() error {
 	if w == nil {
 		return nil
 	}
+	w.stopOnce.Do(func() { close(w.stop) })
 	return w.sub.Unsubscribe()
 }
 
@@ -1257,6 +1294,8 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 		}
 	}
 
+	// Prefix a copy so the caller's slice is left untouched.
+	keys = slices.Clone(keys)
 	// Could be a pattern so don't check for validity as we normally do.
 	for i, key := range keys {
 		var b strings.Builder
@@ -1274,7 +1313,21 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 	}
 
 	// We will block below on placing items on the chan. That is by design.
-	w := &watcher{updates: make(chan KeyValueEntry, 256)}
+	w := &watcher{updates: make(chan KeyValueEntry, 256), stop: make(chan struct{})}
+
+	// Gives up once the watcher is stopped or the context ends.
+	send := func(entry KeyValueEntry) {
+		if w.stopped {
+			return
+		}
+		select {
+		case w.updates <- entry:
+		case <-w.stop:
+			w.stopped = true
+		case <-ctx.Done():
+			w.stopped = true
+		}
+	}
 
 	update := func(m *nats.Msg) {
 		tokens, err := parser.GetMetadataFields(m.Reply)
@@ -1317,7 +1370,7 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 				delta:    delta,
 				op:       op,
 			}
-			w.updates <- entry
+			send(entry)
 		}
 		// Check if done and initial values.
 		if !w.initDone {
@@ -1326,7 +1379,7 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 			// We're done if we've received all expected messages OR there are no more pending.
 			if w.received >= w.initPending || delta == 0 {
 				w.initDone = true
-				w.updates <- nil
+				send(nil)
 			}
 		}
 	}
@@ -1406,25 +1459,26 @@ func (kv *kvs) Keys(ctx context.Context, opts ...WatchOpt) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer watcher.Stop()
-
-	var keys []string
-	for entry := range watcher.Updates() {
-		if entry == nil {
-			break
-		}
-		keys = append(keys, entry.Key())
+	entries, err := collectKVSnapshot(ctx, watcher, nil)
+	if err != nil {
+		return nil, err
 	}
-	if len(keys) == 0 {
+	if len(entries) == 0 {
 		return nil, ErrNoKeysFound
+	}
+	keys := make([]string, len(entries))
+	for i, entry := range entries {
+		keys[i] = entry.Key()
 	}
 	slices.Sort(keys)
 	return slices.Compact(keys), nil
 }
 
 type keyLister struct {
-	watcher KeyWatcher
-	keys    chan string
+	watcher  KeyWatcher
+	keys     chan string
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 // ListKeys will return all keys.
@@ -1436,24 +1490,7 @@ func (kv *kvs) ListKeys(ctx context.Context, opts ...WatchOpt) (KeyLister, error
 	if err != nil {
 		return nil, err
 	}
-	kl := &keyLister{watcher: watcher, keys: make(chan string, 256)}
-
-	go func() {
-		defer close(kl.keys)
-		defer watcher.Stop()
-		for {
-			select {
-			case entry := <-watcher.Updates():
-				if entry == nil {
-					return
-				}
-				kl.keys <- entry.Key()
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-	return kl, nil
+	return newKeyLister(ctx, watcher), nil
 }
 
 // ListKeysFiltered returns a KeyLister for filtered keys in the bucket.
@@ -1465,8 +1502,14 @@ func (kv *kvs) ListKeysFiltered(ctx context.Context, filters ...string) (KeyList
 		return nil, err
 	}
 
-	// Reuse the existing keyLister implementation
-	kl := &keyLister{watcher: watcher, keys: make(chan string, 256)}
+	return newKeyLister(ctx, watcher), nil
+}
+
+// newKeyLister forwards the watcher's initial keys to the lister's channel.
+// It gives up once the lister is stopped or the context ends, even if nothing
+// is reading the keys.
+func newKeyLister(ctx context.Context, watcher KeyWatcher) *keyLister {
+	kl := &keyLister{watcher: watcher, keys: make(chan string, 256), stop: make(chan struct{})}
 
 	go func() {
 		defer close(kl.keys)
@@ -1478,14 +1521,22 @@ func (kv *kvs) ListKeysFiltered(ctx context.Context, filters ...string) (KeyList
 				if entry == nil { // Indicates all initial values are received
 					return
 				}
-				kl.keys <- entry.Key()
+				select {
+				case kl.keys <- entry.Key():
+				case <-kl.stop:
+					return
+				case <-ctx.Done():
+					return
+				}
+			case <-kl.stop:
+				return
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
 
-	return kl, nil
+	return kl
 }
 
 func (kl *keyLister) Keys() <-chan string {
@@ -1493,7 +1544,11 @@ func (kl *keyLister) Keys() <-chan string {
 }
 
 func (kl *keyLister) Stop() error {
-	return kl.watcher.Stop()
+	// Stop the watcher before waking the forwarding goroutine, so its deferred
+	// watcher.Stop() can't race this one to delete the consumer.
+	err := kl.watcher.Stop()
+	kl.stopOnce.Do(func() { close(kl.stop) })
+	return err
 }
 
 // History will return all historical values for the key.
@@ -1503,19 +1558,42 @@ func (kv *kvs) History(ctx context.Context, key string, opts ...WatchOpt) ([]Key
 	if err != nil {
 		return nil, err
 	}
-	defer watcher.Stop()
-
-	var entries []KeyValueEntry
-	for entry := range watcher.Updates() {
-		if entry == nil {
-			break
-		}
-		entries = append(entries, entry)
+	entries, err := collectKVSnapshot(ctx, watcher, nil)
+	if err != nil {
+		return nil, err
 	}
 	if len(entries) == 0 {
 		return nil, ErrKeyNotFound
 	}
 	return entries, nil
+}
+
+// collectKVSnapshot reads through the initial-values marker and always stops
+// the watcher. An interrupted snapshot must not return partial results.
+// If keep is not nil, only the entries it accepts are returned.
+func collectKVSnapshot(ctx context.Context, watcher KeyWatcher, keep func(KeyValueEntry) bool) ([]KeyValueEntry, error) {
+	defer watcher.Stop()
+	updates := watcher.Updates()
+	var entries []KeyValueEntry
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case entry, ok := <-updates:
+			if !ok {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, ErrKeyWatcherClosed
+			}
+			if entry == nil {
+				return entries, nil
+			}
+			if keep == nil || keep(entry) {
+				entries = append(entries, entry)
+			}
+		}
+	}
 }
 
 // Bucket returns the current bucket name.
@@ -1539,7 +1617,6 @@ func (kv *kvs) PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error {
 	if err != nil {
 		return err
 	}
-	defer watcher.Stop()
 
 	var limit time.Time
 	olderThan := o.dmthr
@@ -1552,17 +1629,15 @@ func (kv *kvs) PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error {
 		limit = time.Now().Add(-olderThan)
 	}
 
-	var deleteMarkers []KeyValueEntry
-	for entry := range watcher.Updates() {
-		if entry == nil {
-			break
-		}
-		if op := entry.Operation(); op == KeyValueDelete || op == KeyValuePurge {
-			deleteMarkers = append(deleteMarkers, entry)
-		}
+	// This stops the watcher, so as we purge we do not have the system
+	// continually updating numPending.
+	deleteMarkers, err := collectKVSnapshot(ctx, watcher, func(entry KeyValueEntry) bool {
+		op := entry.Operation()
+		return op == KeyValueDelete || op == KeyValuePurge
+	})
+	if err != nil {
+		return err
 	}
-	// Stop watcher here so as we purge we do not have the system continually updating numPending.
-	watcher.Stop()
 
 	var b strings.Builder
 	// Do actual purges here.

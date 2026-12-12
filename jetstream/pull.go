@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -92,7 +93,16 @@ type (
 		name    string
 		info    atomic.Pointer[ConsumerInfo]
 		subs    syncx.Map[string, *pullSubscription]
-		pinID   string
+		pinID   atomic.Pointer[string]
+
+		// checkingResource is set while a check started by
+		// startResourceCheck runs, so the subscriptions of this handle run
+		// one check at a time.
+		checkingResource atomic.Bool
+		// nextResourceCheck is the time, in Unix nanoseconds, before which
+		// no new check starts: one heartbeat interval after the last check
+		// ended.
+		nextResourceCheck atomic.Int64
 	}
 
 	pullRequest struct {
@@ -126,7 +136,11 @@ type (
 		ThresholdMessages       int
 		ThresholdBytes          int
 		StopAfter               int
+		AbortOnMissingResource  bool
 		notifyOnReconnect       bool
+		// noResourceCheck turns the check for a missing consumer or stream
+		// off, for the ordered consumer, which replaces its consumer itself.
+		noResourceCheck bool
 	}
 
 	ConsumeErrHandlerFunc func(consumeCtx ConsumeContext, err error)
@@ -141,7 +155,6 @@ type (
 		errs              chan error
 		pending           pendingMsgs
 		hbMonitor         *hbMonitor
-		fetchInProgress   atomic.Uint32
 		closed            atomic.Uint32
 		draining          atomic.Uint32
 		done              chan struct{}
@@ -150,6 +163,14 @@ type (
 		consumeOpts       *consumeOpts
 		delivered         int
 		closedCh          chan struct{}
+		// set by Consume once anything but a 503 arrives, as everything else
+		// comes from the consumer, while a 503 means no consumer served the pull
+		reachedConsumer atomic.Bool
+		// activity counts messages other than a 503, so a resource check can
+		// tell whether the consumer was heard from after it started.
+		activity atomic.Uint64
+		// noResponders counts 503s in a row: any other message resets it.
+		noResponders atomic.Uint32
 	}
 
 	pendingMsgs struct {
@@ -210,6 +231,11 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
 	}
+	if consumeOpts.ErrHandler == nil && !consumeOpts.AbortOnMissingResource {
+		// Nothing would see the result of a check, so do not spend a
+		// consumer info request on it.
+		consumeOpts.noResourceCheck = true
+	}
 
 	priorityGroups := info.Config.PriorityGroups
 	if len(priorityGroups) != 0 {
@@ -249,6 +275,13 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 			sub.hbMonitor.Stop()
 		}
 		userMsg, msgErr := checkMsg(msg)
+		if !errors.Is(msgErr, nats.ErrNoResponders) {
+			sub.activity.Add(1)
+			sub.noResponders.Store(0)
+			if !sub.reachedConsumer.Load() {
+				sub.reachedConsumer.Store(true)
+			}
+		}
 		if !userMsg && msgErr == nil {
 			if sub.hbMonitor != nil {
 				sub.hbMonitor.Reset(2 * consumeOpts.Heartbeat)
@@ -273,6 +306,9 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 
 			if sub.consumeOpts.ErrHandler != nil && notifyErr != nil {
 				sub.consumeOpts.ErrHandler(sub, notifyErr)
+			}
+			if errors.Is(notifyErr, nats.ErrNoResponders) {
+				sub.startResourceCheck()
 			}
 			if termErr != nil {
 				if sub.closed.Load() == 1 {
@@ -412,7 +448,8 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 				if sub.consumeOpts.ErrHandler != nil {
 					sub.consumeOpts.ErrHandler(sub, err)
 				}
-				if errors.Is(err, ErrConnectionClosed) {
+				if errors.Is(err, ErrConnectionClosed) ||
+					(sub.consumeOpts.AbortOnMissingResource && isResourceNotFound(err)) {
 					sub.Stop()
 				}
 			case <-sub.done:
@@ -461,7 +498,7 @@ func (s *pullSubscription) checkPending() {
 	// PullMaxMessagesWithBytesLimit
 	if (s.pending.msgCount < s.consumeOpts.ThresholdMessages ||
 		(s.pending.byteCount < s.consumeOpts.ThresholdBytes && s.consumeOpts.MaxBytes != 0 && !s.consumeOpts.LimitSize)) &&
-		s.fetchInProgress.Load() == 0 {
+		len(s.fetchNext) == 0 {
 
 		var batchSize, maxBytes int
 		batchSize = s.consumeOpts.MaxMessages - s.pending.msgCount
@@ -701,14 +738,22 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 				hbMonitor.Reset(2 * s.consumeOpts.Heartbeat)
 			}
 			userMsg, msgErr := checkMsg(msg)
+			if !errors.Is(msgErr, nats.ErrNoResponders) {
+				s.activity.Add(1)
+				s.noResponders.Store(0)
+			}
 			if !userMsg {
 				// heartbeat message
 				if msgErr == nil {
 					continue
 				}
-				if termErr, _ := s.handleStatusMsg(msg, msgErr); termErr != nil {
+				termErr, notifyErr := s.handleStatusMsg(msg, msgErr)
+				if termErr != nil {
 					s.Stop()
 					return nil, termErr
+				}
+				if errors.Is(notifyErr, nats.ErrNoResponders) {
+					s.startResourceCheck()
 				}
 				continue
 			}
@@ -719,6 +764,12 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 			s.incrementDeliveredMsgs()
 			return s.consumer.js.toJSMsg(msg), nil
 		case err := <-s.errs:
+			if isResourceNotFound(err) {
+				if s.consumeOpts.AbortOnMissingResource {
+					s.Stop()
+				}
+				return nil, err
+			}
 			if errors.Is(err, ErrNoHeartbeat) {
 				s.pending.msgCount = 0
 				s.pending.byteCount = 0
@@ -791,6 +842,100 @@ func (s *pullSubscription) handleStatusMsg(msg *nats.Msg, msgErr error) (error, 
 		}
 	}
 	return nil, nil
+}
+
+// startResourceCheck checks in the background whether the consumer and its
+// stream still exist, once a second pull request in a row got a no responders
+// status: a live consumer gives a 503 on a restart or leader election, and
+// most of those are gone by the next pull. The subscriptions of one consumer
+// handle run at most one check at a time, and start one at most once per
+// heartbeat interval after the last one ended, since anything that can
+// publish to the pull inbox can send a 503.
+func (s *pullSubscription) startResourceCheck() {
+	if s.consumeOpts.noResourceCheck || s.closed.Load() == 1 {
+		return
+	}
+	if s.noResponders.Add(1) < 2 {
+		return
+	}
+	p := s.consumer
+	if !p.checkingResource.CompareAndSwap(false, true) {
+		return
+	}
+	if time.Now().UnixNano() < p.nextResourceCheck.Load() {
+		p.checkingResource.Store(false)
+		return
+	}
+	go p.checkResource(s.consumeOpts.Heartbeat)
+}
+
+// checkResource asks the server for the consumer info, after a random delay
+// of up to one heartbeat interval: clients that got their 503s together
+// would otherwise all send it at the same moment. If the consumer or its
+// stream is not found, it reports ErrConsumerNotFound or ErrStreamNotFound to
+// every subscription of this handle that runs the check, unless the
+// subscription got a message since the check started, which means the
+// consumer is back.
+func (p *pullConsumer) checkResource(hb time.Duration) {
+	defer func() {
+		p.nextResourceCheck.Store(time.Now().Add(hb).UnixNano())
+		p.checkingResource.Store(false)
+	}()
+
+	type subActivity struct {
+		sub      *pullSubscription
+		activity uint64
+	}
+	var subs []subActivity
+	p.subs.Range(func(_ string, sub *pullSubscription) bool {
+		if !sub.consumeOpts.noResourceCheck {
+			subs = append(subs, subActivity{sub, sub.activity.Load()})
+		}
+		return true
+	})
+	// waiting drops the subscriptions that are closed or heard from the
+	// consumer since the check started.
+	waiting := func() {
+		subs = slices.DeleteFunc(subs, func(s subActivity) bool {
+			return s.sub.closed.Load() == 1 || s.sub.activity.Load() != s.activity
+		})
+	}
+	if hb > 0 {
+		time.Sleep(rand.N(hb))
+	}
+	if waiting(); len(subs) == 0 {
+		return
+	}
+
+	resp, err := p.infoRequest(context.Background())
+	if err != nil || resp.Error == nil {
+		// Any other result, such as a timeout or no responders while the
+		// server is still recovering, leaves the subscriptions running.
+		return
+	}
+	var gone error
+	switch resp.Error.ErrorCode {
+	case JSErrCodeConsumerNotFound:
+		gone = ErrConsumerNotFound
+	case JSErrCodeStreamNotFound:
+		gone = ErrStreamNotFound
+	default:
+		return
+	}
+	waiting()
+	for _, s := range subs {
+		// Do not block: the next 503 starts a new check if this one is
+		// dropped because errs is full.
+		select {
+		case s.sub.errs <- gone:
+		default:
+		}
+	}
+}
+
+// isResourceNotFound reports whether err was reported by checkResource.
+func isResourceNotFound(err error) bool {
+	return errors.Is(err, ErrConsumerNotFound) || errors.Is(err, ErrStreamNotFound)
 }
 
 func (hb *hbMonitor) Stop() {
@@ -953,107 +1098,134 @@ func (p *pullConsumer) FetchNoWait(batch int) (MessageBatch, error) {
 }
 
 func (p *pullConsumer) fetch(req *pullRequest) (MessageBatch, error) {
-	res := &fetchResult{
-		msgs: make(chan Msg, req.Batch),
+	resultBufferSize := req.Batch
+	if req.MaxBytes > 0 {
+		// Each message has a non-empty subject, so the byte limit is also
+		// an upper bound on the message count. Keep enough result capacity
+		// to finish the fetch even when the caller does not read the batch.
+		resultBufferSize = min(resultBufferSize, req.MaxBytes)
 	}
-	msgs := make(chan *nats.Msg, 2*req.Batch)
-	subject := p.js.apiSubject(fmt.Sprintf(apiRequestNextT, p.stream, p.name))
+	res := &fetchResult{msgs: make(chan Msg, resultBufferSize)}
+	sub := &pullSubscription{consumer: p}
+	var expiryTimer, heartbeatTimer *time.Timer
+	var stopContext func() bool
+	var heartbeatDeadline time.Time
+	var receivedMsgs, receivedBytes int
 
-	sub := &pullSubscription{
-		consumer: p,
-		done:     make(chan struct{}, 1),
-		msgs:     msgs,
-		errs:     make(chan error, 10),
+	// All callbacks and setup share the result lock. In particular, a reply
+	// cannot finish the fetch before its subscription and timers are ready.
+	res.Lock()
+	defer res.Unlock()
+	finish := func(err error) {
+		if res.done {
+			return
+		}
+		res.err = err
+		res.done = true
+		if expiryTimer != nil {
+			expiryTimer.Stop()
+		}
+		if heartbeatTimer != nil {
+			heartbeatTimer.Stop()
+		}
+		if stopContext != nil {
+			stopContext()
+		}
+		if sub.subscription != nil {
+			sub.subscription.Unsubscribe()
+		}
+		close(res.msgs)
 	}
+
 	inbox := p.js.conn.NewInbox()
 	var err error
-	sub.subscription, err = p.js.conn.ChanSubscribe(inbox, sub.msgs)
+	sub.subscription, err = p.js.conn.Subscribe(inbox, func(msg *nats.Msg) {
+		res.Lock()
+		defer res.Unlock()
+		if res.done {
+			return
+		}
+		if heartbeatTimer != nil {
+			heartbeatDeadline = time.Now().Add(2 * req.Heartbeat)
+			heartbeatTimer.Reset(2 * req.Heartbeat)
+		}
+		userMsg, err := checkMsg(msg)
+		if err != nil {
+			if errors.Is(err, ErrPinIDMismatch) {
+				p.setPinID("")
+			}
+			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, ErrNoMessages) || errors.Is(err, ErrMaxBytesExceeded) {
+				err = nil
+			}
+			finish(err)
+			return
+		}
+		if !userMsg {
+			return
+		}
+		if pinID := msg.Header.Get("Nats-Pin-Id"); pinID != "" {
+			p.setPinID(pinID)
+		}
+		res.msgs <- p.js.toJSMsg(msg)
+		tokens, err := parser.GetMetadataFields(msg.Reply)
+		if err != nil {
+			finish(fmt.Errorf("parsing message metadata: %s", err))
+			return
+		}
+		res.sseq = parser.ParseNum(tokens[parser.AckStreamSeqTokenPos])
+		receivedMsgs++
+		if req.MaxBytes != 0 {
+			receivedBytes += msg.Size()
+		}
+		if receivedMsgs == req.Batch || (req.MaxBytes != 0 && receivedBytes >= req.MaxBytes) {
+			finish(nil)
+		}
+	})
 	if err != nil {
+		finish(err)
+		return nil, err
+	}
+	// The pull request bounds the number and size of messages, so the
+	// subscription can queue replies without a second fixed-size buffer.
+	if err := sub.subscription.SetPendingLimits(-1, -1); err != nil {
+		finish(err)
 		return nil, err
 	}
 	req.PinID = p.getPinID()
+	subject := p.js.apiSubject(fmt.Sprintf(apiRequestNextT, p.stream, p.name))
 	if err := sub.pull(req, subject); err != nil {
+		finish(err)
 		return nil, err
 	}
-
-	var receivedMsgs, receivedBytes int
-	hbTimer := sub.scheduleHeartbeatCheck(req.Heartbeat)
-
-	// Use context if provided
-	var ctxDone <-chan struct{}
-	if req.ctx != nil {
-		ctxDone = req.ctx.Done()
-	}
-
-	go func(res *fetchResult) {
-		defer sub.subscription.Unsubscribe()
-		defer close(res.msgs)
-		for {
-			select {
-			case msg := <-msgs:
-				res.Lock()
-				if hbTimer != nil {
-					hbTimer.Reset(2 * req.Heartbeat)
-				}
-				userMsg, err := checkMsg(msg)
-				if err != nil {
-					errNotTimeoutOrNoMsgs := !errors.Is(err, nats.ErrTimeout) && !errors.Is(err, ErrNoMessages)
-					if errNotTimeoutOrNoMsgs && !errors.Is(err, ErrMaxBytesExceeded) {
-						res.err = err
-					}
-					if errors.Is(err, ErrPinIDMismatch) {
-						p.setPinID("")
-					}
-					res.done = true
-					res.Unlock()
-					return
-				}
-				if !userMsg {
-					res.Unlock()
-					continue
-				}
-				if pinId := msg.Header.Get("Nats-Pin-Id"); pinId != "" {
-					p.setPinID(pinId)
-				}
-				res.msgs <- p.js.toJSMsg(msg)
-				tokens, err := parser.GetMetadataFields(msg.Reply)
-				if err != nil {
-					res.err = fmt.Errorf("parsing message metadata: %s", err)
-					res.done = true
-					res.Unlock()
-					return
-				}
-				res.sseq = parser.ParseNum(tokens[parser.AckStreamSeqTokenPos])
-				receivedMsgs++
-				if req.MaxBytes != 0 {
-					receivedBytes += msg.Size()
-				}
-				if receivedMsgs == req.Batch || (req.MaxBytes != 0 && receivedBytes >= req.MaxBytes) {
-					res.done = true
-					res.Unlock()
-					return
-				}
-				res.Unlock()
-			case err := <-sub.errs:
-				res.Lock()
-				res.err = err
-				res.done = true
-				res.Unlock()
-				return
-			case <-time.After(req.Expires + 1*time.Second):
-				res.Lock()
-				res.done = true
-				res.Unlock()
-				return
-			case <-ctxDone:
-				res.Lock()
-				res.err = req.ctx.Err()
-				res.done = true
-				res.Unlock()
+	expiryTimer = time.AfterFunc(req.Expires+time.Second, func() {
+		res.Lock()
+		defer res.Unlock()
+		finish(nil)
+	})
+	if req.Heartbeat > 0 {
+		heartbeatDeadline = time.Now().Add(2 * req.Heartbeat)
+		heartbeatTimer = time.AfterFunc(2*req.Heartbeat, func() {
+			res.Lock()
+			defer res.Unlock()
+			if res.done {
 				return
 			}
-		}
-	}(res)
+			// A reply may reset the deadline after this callback has started
+			// but before it obtains the lock. Do not expire a refreshed fetch.
+			if remaining := time.Until(heartbeatDeadline); remaining > 0 {
+				heartbeatTimer.Reset(remaining)
+				return
+			}
+			finish(ErrNoHeartbeat)
+		})
+	}
+	if req.ctx != nil {
+		stopContext = context.AfterFunc(req.ctx, func() {
+			res.Lock()
+			defer res.Unlock()
+			finish(req.ctx.Err())
+		})
+	}
 	return res, nil
 }
 
@@ -1097,8 +1269,6 @@ func (s *pullSubscription) pullMessages(subject string) {
 	for {
 		select {
 		case req := <-s.fetchNext:
-			s.fetchInProgress.Store(1)
-
 			if err := s.pull(req, subject); err != nil {
 				if errors.Is(err, ErrMsgIteratorClosed) {
 					s.cleanup()
@@ -1111,7 +1281,6 @@ func (s *pullSubscription) pullMessages(subject string) {
 				case <-s.done:
 				}
 			}
-			s.fetchInProgress.Store(0)
 		case <-s.done:
 			s.cleanup()
 			return
@@ -1242,6 +1411,9 @@ func parseMessagesOpts(ordered bool, maxRequestBatch int, opts ...PullMessagesOp
 // exceeds MaxRequestBatch fails server-side, and if the caller didn't
 // choose the value themselves, they have no reasonable way to predict it.
 func (consumeOpts *consumeOpts) setDefaults(ordered bool, maxRequestBatch int) error {
+	if ordered && consumeOpts.AbortOnMissingResource {
+		return errors.New("abort on missing resource is not supported for ordered consumers")
+	}
 	// we cannot use both max messages and max bytes unless we're using max bytes as fetch size limiter
 	if consumeOpts.MaxBytes != unset && consumeOpts.MaxMessages != unset && !consumeOpts.LimitSize {
 		return errors.New("only one of MaxMessages and MaxBytes can be specified")
@@ -1302,13 +1474,14 @@ func (consumeOpts *consumeOpts) setDefaults(ordered bool, maxRequestBatch int) e
 }
 
 func (c *pullConsumer) getPinID() string {
-	c.Lock()
-	defer c.Unlock()
-	return c.pinID
+	if pinID := c.pinID.Load(); pinID != nil {
+		return *pinID
+	}
+	return ""
 }
 
 func (c *pullConsumer) setPinID(pinID string) {
-	c.Lock()
-	defer c.Unlock()
-	c.pinID = pinID
+	if c.getPinID() != pinID {
+		c.pinID.Store(new(pinID))
+	}
 }

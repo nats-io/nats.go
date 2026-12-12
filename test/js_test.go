@@ -8915,6 +8915,57 @@ func TestPublishAsyncAckTimeout(t *testing.T) {
 	})
 }
 
+func TestPublishAsyncAckTimeoutRepublishInErrHandler(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		var once sync.Once
+		republished := make(chan error, 1)
+		js, err := nc.JetStream(
+			nats.PublishAsyncTimeout(50*time.Millisecond),
+			nats.PublishAsyncErrHandler(func(js nats.JetStream, m *nats.Msg, e error) {
+				if !errors.Is(e, nats.ErrAsyncPublishTimeout) {
+					return
+				}
+				once.Do(func() {
+					_, err := js.PublishMsgAsync(&nats.Msg{Subject: m.Subject, Data: []byte("republished")})
+					republished <- err
+				})
+			}),
+		)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		_, err = js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}, NoAck: true})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		if _, err := js.PublishAsync("FOO.A", []byte("hello")); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		select {
+		case err := <-republished:
+			if err != nil {
+				t.Fatalf("Unexpected error republishing: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Republish from error handler deadlocked")
+		}
+
+		checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+			msg, err := js.GetLastMsg("foo", "FOO.A")
+			if err != nil {
+				return err
+			}
+			if string(msg.Data) != "republished" {
+				return fmt.Errorf("expected last message %q; got %q", "republished", msg.Data)
+			}
+			return nil
+		})
+	})
+}
+
 func TestPublishAsyncClearStall(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		js, err := nc.JetStream(
@@ -9138,6 +9189,49 @@ func TestPublishAsyncRetry(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestPublishAsyncRetryConnClosed(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		// No stream listens on "foo", so the first attempt gets a no
+		// responders reply and a retry is scheduled.
+		ack, err := js.PublishAsync("foo", []byte("hello"),
+			nats.RetryAttempts(1),
+			nats.RetryWait(300*time.Millisecond))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		publishComplete := js.PublishAsyncComplete()
+		// The retry fails to publish on the closed connection.
+		nc.Close()
+
+		select {
+		case <-publishComplete:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Did not receive completion signal")
+		}
+		select {
+		case err := <-ack.Err():
+			if !errors.Is(err, nats.ErrConnectionClosed) {
+				t.Fatalf("Expected error: %v; got: %v", nats.ErrConnectionClosed, err)
+			}
+		default:
+			t.Fatalf("Expected ack error once publish is complete")
+		}
+		if n := js.PublishAsyncPending(); n != 0 {
+			t.Fatalf("Expected no pending acks; got: %d", n)
+		}
+	})
 }
 
 func TestJetStreamCleanupPublisher(t *testing.T) {
@@ -10619,6 +10713,107 @@ func TestJetStreamOrderedConsumerFirstMsgDroppedKeepsStartPosition(t *testing.T)
 		defer rec.mu.Unlock()
 		if len(rec.order) != 1 || rec.order[0] != 101 {
 			t.Fatalf("Expected only stream seq 101, got %v", rec.order)
+		}
+	})
+}
+
+func TestJetStreamPullSubscribeEmptyMessageWithStatusHeader(t *testing.T) {
+	// A stream message may have its own "Status" header and no payload. It
+	// must be delivered, not taken for a status message from the server.
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO"}}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		m := nats.NewMsg("FOO")
+		m.Header.Set("Status", "active")
+		if _, err := js.PublishMsg(m); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		check := func(t *testing.T, msgs []*nats.Msg) {
+			t.Helper()
+			if len(msgs) != 1 {
+				t.Fatalf("Expected 1 message; got %d", len(msgs))
+			}
+			if got := msgs[0].Header.Get("Status"); got != "active" {
+				t.Fatalf("Expected Status header %q; got %q", "active", got)
+			}
+		}
+
+		t.Run("fetch", func(t *testing.T) {
+			sub, err := js.PullSubscribe("FOO", "fetch")
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer sub.Unsubscribe()
+			msgs, err := sub.Fetch(1, nats.MaxWait(2*time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			check(t, msgs)
+		})
+
+		t.Run("fetch batch", func(t *testing.T) {
+			sub, err := js.PullSubscribe("FOO", "batch")
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer sub.Unsubscribe()
+			batch, err := sub.FetchBatch(1, nats.MaxWait(2*time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			var msgs []*nats.Msg
+			for msg := range batch.Messages() {
+				msgs = append(msgs, msg)
+			}
+			if err := batch.Error(); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			check(t, msgs)
+		})
+	})
+}
+
+func TestJetStreamDirectGetMsgWithStatusHeader(t *testing.T) {
+	// A stored message may have its own "Status" header and no payload. It
+	// must be returned, not taken for a status response from the server.
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO"}, AllowDirect: true}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		m := nats.NewMsg("FOO")
+		m.Header.Set("Status", "active")
+		if _, err := js.PublishMsg(m); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		check := func(t *testing.T, msg *nats.RawStreamMsg, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if msg.Sequence != 1 || msg.Subject != "FOO" {
+				t.Fatalf("Expected message 1 on FOO; got %d on %q", msg.Sequence, msg.Subject)
+			}
+			if got := msg.Header.Get("Status"); got != "active" {
+				t.Fatalf("Expected Status header %q; got %q", "active", got)
+			}
+		}
+		msg, err := js.GetMsg("foo", 1, nats.DirectGet())
+		check(t, msg, err)
+		msg, err = js.GetLastMsg("foo", "FOO", nats.DirectGet())
+		check(t, msg, err)
+
+		// A missing message is still reported as such.
+		if _, err := js.GetMsg("foo", 2, nats.DirectGet()); err != nats.ErrMsgNotFound {
+			t.Fatalf("Expected error: %v; got: %v", nats.ErrMsgNotFound, err)
 		}
 	})
 }

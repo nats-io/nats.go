@@ -468,6 +468,19 @@ func (obs *obs) Put(meta *ObjectMeta, r io.Reader, opts ...ObjectOpt) (*ObjectIn
 		}
 	}
 
+	// Wait for the chunks to be stored, since the meta rolls up the previous version.
+	select {
+	case <-jetStream.PublishAsyncComplete():
+		if err := getErr(); err != nil {
+			if purgeErr := purgePartial(); purgeErr != nil {
+				return nil, errors.Join(err, purgeErr)
+			}
+			return nil, err
+		}
+	case <-time.After(obs.js.opts.wait):
+		return nil, ErrTimeout
+	}
+
 	// Prepare the meta message
 	metaSubj := fmt.Sprintf(objMetaPreTmpl, obs.name, encodeName(meta.Name))
 	mm := NewMsg(metaSubj)
@@ -622,7 +635,7 @@ func (obs *obs) Get(name string, opts ...GetObjectOpt) (ObjectResult, error) {
 		// is the link in the same bucket?
 		lbuck := info.ObjectMeta.Opts.Link.Bucket
 		if lbuck == obs.name {
-			return obs.Get(info.ObjectMeta.Opts.Link.Name)
+			return obs.Get(info.ObjectMeta.Opts.Link.Name, opts...)
 		}
 
 		// different bucket
@@ -630,7 +643,7 @@ func (obs *obs) Get(name string, opts ...GetObjectOpt) (ObjectResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		return lobs.Get(info.ObjectMeta.Opts.Link.Name)
+		return lobs.Get(info.ObjectMeta.Opts.Link.Name, opts...)
 	}
 
 	result := &objResult{info: info, ctx: ctx, readTimeout: obs.js.opts.wait}
@@ -772,16 +785,20 @@ func (obs *obs) AddLink(name string, obj *ObjectInfo) (*ObjectInfo, error) {
 		return nil, ErrNoLinkToLink
 	}
 
-	// If object with link's name is found, error.
+	// If object with link's name is found and is not deleted, error.
 	// If link with link's name is found, that's okay to overwrite.
 	// If there was an error that was not ErrObjectNotFound, error.
 	einfo, err := obs.GetInfo(name, GetObjectInfoShowDeleted())
 	if einfo != nil {
-		if !einfo.isLink() {
+		if !einfo.isLink() && !einfo.Deleted {
 			return nil, ErrObjectAlreadyExists
 		}
 	} else if err != ErrObjectNotFound {
 		return nil, err
+	}
+	// A stale info of the deleted object would make the link point at itself.
+	if obj.Bucket == obs.name && obj.Name == name {
+		return nil, ErrNoLinkToDeleted
 	}
 
 	// create the meta for the link
@@ -812,12 +829,12 @@ func (ob *obs) AddBucketLink(name string, bucket ObjectStore) (*ObjectInfo, erro
 		return nil, ErrBucketMalformed
 	}
 
-	// If object with link's name is found, error.
+	// If object with link's name is found and is not deleted, error.
 	// If link with link's name is found, that's okay to overwrite.
 	// If there was an error that was not ErrObjectNotFound, error.
 	einfo, err := ob.GetInfo(name, GetObjectInfoShowDeleted())
 	if einfo != nil {
-		if !einfo.isLink() {
+		if !einfo.isLink() && !einfo.Deleted {
 			return nil, ErrObjectAlreadyExists
 		}
 	} else if err != ErrObjectNotFound {
@@ -958,7 +975,11 @@ func (obs *obs) GetInfo(name string, opts ...GetObjectInfoOpt) (*ObjectInfo, err
 	metaSubj := fmt.Sprintf(objMetaPreTmpl, obs.name, encodeName(name)) // used as data in a JS API call
 	stream := fmt.Sprintf(objNameTmpl, obs.name)
 
-	m, err := obs.js.GetLastMsg(stream, metaSubj)
+	var jsOpts []JSOpt
+	if o.ctx != nil {
+		jsOpts = append(jsOpts, Context(o.ctx))
+	}
+	m, err := obs.js.GetLastMsg(stream, metaSubj, jsOpts...)
 	if err != nil {
 		if errors.Is(err, ErrMsgNotFound) {
 			err = ErrObjectNotFound
@@ -1128,9 +1149,9 @@ func (obs *obs) Watch(opts ...WatchOpt) (ObjectWatcher, error) {
 		return nil, err
 	}
 	// Set us up to close when the waitForMessages func returns.
-	sub.pDone = func(_ string) {
+	sub.SetClosedHandler(func(_ string) {
 		close(w.updates)
-	}
+	})
 	w.sub = sub
 	return w, nil
 }
@@ -1263,10 +1284,14 @@ func (obs *obs) Status() (ObjectStoreStatus, error) {
 
 // Read impl.
 func (o *objResult) Read(p []byte) (n int, err error) {
+	// Snapshot the state needed for the read under the lock, then
+	// perform the blocking read without holding the lock so that a
+	// concurrent Close() can close the connection to unblock this
+	// read instead of deadlocking on o.Lock().
 	o.Lock()
-	defer o.Unlock()
 	readDeadline := time.Now().Add(o.readTimeout)
-	if ctx := o.ctx; ctx != nil {
+	ctx := o.ctx
+	if ctx != nil {
 		if deadline, ok := ctx.Deadline(); ok {
 			readDeadline = deadline
 		}
@@ -1281,31 +1306,30 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 		}
 	}
 	if o.err != nil {
-		return 0, o.err
+		err = o.err
+		o.Unlock()
+		return 0, err
 	}
 	if o.r == nil {
+		o.Unlock()
 		return 0, io.EOF
 	}
 
 	r := o.r.(net.Conn)
+	o.Unlock()
+
 	r.SetReadDeadline(readDeadline)
 	n, err = r.Read(p)
-	if err, ok := err.(net.Error); ok && err.Timeout() {
-		if ctx := o.ctx; ctx != nil {
-			select {
-			case <-ctx.Done():
-				if ctx.Err() == context.Canceled {
-					return 0, ctx.Err()
-				} else {
-					return 0, ErrTimeout
-				}
-			default:
-				err = nil
-			}
+	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return 0, ctx.Err()
 		}
+		return 0, ErrTimeout
 	}
 	if err == io.EOF {
 		// Make sure the digest matches.
+		o.Lock()
+		defer o.Unlock()
 		sha := o.digest.Sum(nil)
 		rsha, decodeErr := DecodeObjectDigest(o.info.Digest)
 		if decodeErr != nil {
@@ -1363,8 +1387,7 @@ func (js *js) ObjectStoreNames(opts ...ObjectOpt) <-chan string {
 	if o.ctx == nil {
 		o.ctx, cancel = context.WithTimeout(context.Background(), defaultRequestWait)
 	}
-	l := &streamLister{js: js}
-	l.js.opts.streamListSubject = fmt.Sprintf(objAllChunksPreTmpl, "*")
+	l := &streamLister{js: js.listContext(fmt.Sprintf(objAllChunksPreTmpl, "*"))}
 	l.js.opts.ctx = o.ctx
 	go func() {
 		if cancel != nil {
@@ -1403,8 +1426,7 @@ func (js *js) ObjectStores(opts ...ObjectOpt) <-chan ObjectStoreStatus {
 	if o.ctx == nil {
 		o.ctx, cancel = context.WithTimeout(context.Background(), defaultRequestWait)
 	}
-	l := &streamLister{js: js}
-	l.js.opts.streamListSubject = fmt.Sprintf(objAllChunksPreTmpl, "*")
+	l := &streamLister{js: js.listContext(fmt.Sprintf(objAllChunksPreTmpl, "*"))}
 	l.js.opts.ctx = o.ctx
 	go func() {
 		if cancel != nil {

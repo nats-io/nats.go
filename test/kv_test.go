@@ -280,8 +280,13 @@ func TestKeyValueWatch(t *testing.T) {
 			watcher.Stop()
 
 			// test watcher with multiple filters
-			watcher, err = kv.WatchFiltered([]string{"t.name", "name"})
+			filters := []string{"t.name", "name"}
+			watcher, err = kv.WatchFiltered(filters)
 			expectOk(t, err)
+			// The caller's filters must not be modified.
+			if filters[0] != "t.name" || filters[1] != "name" {
+				t.Fatalf("Expected filters to be unchanged, got %q", filters)
+			}
 			expectInitDone = expectInitDoneF(t, watcher)
 			expectUpdate = expectUpdateF(t, watcher)
 			expectPurge := expectPurgeF(t, watcher)
@@ -430,6 +435,13 @@ func TestKeyValueWatch(t *testing.T) {
 			expectErr(t, err, nats.ErrInvalidKey)
 
 			_, err = kv.Watch("foo..bar")
+			expectErr(t, err, nats.ErrInvalidKey)
+
+			// wildcards that are part of a token would only match literally
+			_, err = kv.Watch("foo*")
+			expectErr(t, err, nats.ErrInvalidKey)
+
+			_, err = kv.Watch("foo>")
 			expectErr(t, err, nats.ErrInvalidKey)
 		})
 	})

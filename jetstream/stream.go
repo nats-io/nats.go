@@ -631,8 +631,10 @@ func (s *stream) getMsg(ctx context.Context, mreq *apiMsgGetRequest) (*RawStream
 }
 
 func convertDirectGetMsgResponseToMsg(r *nats.Msg) (*RawStreamMsg, error) {
-	// Check for 404/408. We would get a no-payload message and a "Status" header
-	if len(r.Data) == 0 {
+	// Check for 404/408. We would get a no-payload message and a "Status" header.
+	// A stored message may have its own "Status" header and no payload, but
+	// the server adds the stream header to it, never to a status response.
+	if len(r.Data) == 0 && r.Header.Get(StreamHeader) == "" {
 		val := r.Header.Get(statusHdr)
 		if val != "" {
 			switch val {
@@ -741,14 +743,14 @@ func (s *stream) ListConsumers(ctx context.Context) ConsumerInfoLister {
 				return
 			}
 			for _, info := range page {
+				if info == nil {
+					continue
+				}
 				select {
+				case l.consumers <- info:
 				case <-ctx.Done():
 					l.err = ctx.Err()
 					return
-				default:
-				}
-				if info != nil {
-					l.consumers <- info
 				}
 			}
 			if errors.Is(err, ErrEndOfData) {

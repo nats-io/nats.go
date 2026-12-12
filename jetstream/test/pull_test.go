@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3885,4 +3887,866 @@ func TestPullConsumerMaxReconnectsExceeded(t *testing.T) {
 		}
 
 	})
+}
+
+func TestPullConsumerFetchDelayedReader(t *testing.T) {
+	const count = 3000
+	for _, fetch := range []struct {
+		name  string
+		fetch func(jetstream.Consumer) (jetstream.MessageBatch, error)
+	}{
+		{"bytes", func(c jetstream.Consumer) (jetstream.MessageBatch, error) {
+			return c.FetchBytes(512<<10, jetstream.FetchMaxWait(time.Second))
+		}},
+		{"messages", func(c jetstream.Consumer) (jetstream.MessageBatch, error) {
+			return c.Fetch(count, jetstream.FetchMaxWait(2*time.Second))
+		}},
+		{"messages and bytes", func(c jetstream.Consumer) (jetstream.MessageBatch, error) {
+			return c.Fetch(count, jetstream.FetchMaxBytes(4<<20), jetstream.FetchMaxWait(2*time.Second))
+		}},
+		{"no wait", func(c jetstream.Consumer) (jetstream.MessageBatch, error) {
+			return c.FetchNoWait(count + 1)
+		}},
+	} {
+		t.Run(fetch.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 5*time.Second)
+				stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				consumer, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckExplicitPolicy, MaxAckPending: -1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < count; i++ {
+					if _, err := js.Publish(ctx, "FOO", []byte(fmt.Sprintf("msg-%d", i))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				subscriptions := nc.NumSubscriptions()
+				batch, err := fetch.fetch(consumer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Let the server deliver the entire batch before reading. Buffering
+				// must not discard messages or impose a smaller message-count limit.
+				checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+					info, err := consumer.Info(ctx)
+					if err != nil {
+						return err
+					}
+					if info.Delivered.Consumer != count {
+						return fmt.Errorf("Expected %d delivered messages; got %d", count, info.Delivered.Consumer)
+					}
+					return nil
+				})
+				// Completion must release the fetch subscription without a reader.
+				checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+					if nc.NumSubscriptions() != subscriptions {
+						return fmt.Errorf("Fetch subscription was not released")
+					}
+					return nil
+				})
+				received := 0
+				for msg := range batch.Messages() {
+					if got, want := string(msg.Data()), fmt.Sprintf("msg-%d", received); got != want {
+						t.Fatalf("Expected %q; got %q", want, got)
+					}
+					if err := msg.Ack(); err != nil {
+						t.Fatal(err)
+					}
+					received++
+				}
+				if err := batch.Error(); err != nil {
+					t.Fatal(err)
+				}
+				if received != count {
+					t.Fatalf("Expected %d messages; got %d", count, received)
+				}
+			})
+		})
+	}
+}
+
+func TestPullConsumerFetchBytesCancelBuffered(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 15*time.Second)
+		stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumer, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckNonePolicy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const count = 3000
+		for i := 0; i < count; i++ {
+			if _, err := js.Publish(ctx, "FOO", []byte(fmt.Sprintf("msg-%d", i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		subscriptions := nc.NumSubscriptions()
+		fetchCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batch, err := consumer.FetchBytes(4<<20, jetstream.FetchContext(fetchCtx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+			info, err := consumer.Info(ctx)
+			if err != nil {
+				return err
+			}
+			if info.Delivered.Consumer != count {
+				return fmt.Errorf("Expected %d delivered messages; got %d", count, info.Delivered.Consumer)
+			}
+			return nil
+		})
+		cancel()
+		received := 0
+		for {
+			select {
+			case msg, ok := <-batch.Messages():
+				if !ok {
+					if !errors.Is(batch.Error(), context.Canceled) {
+						t.Fatalf("Expected context cancellation; got %v", batch.Error())
+					}
+					if received == 0 {
+						t.Fatal("Expected buffered messages after cancellation")
+					}
+					checkFor(t, time.Second, 10*time.Millisecond, func() error {
+						if nc.NumSubscriptions() != subscriptions {
+							return fmt.Errorf("Fetch subscription was not released")
+						}
+						return nil
+					})
+					return
+				}
+				if got, want := string(msg.Data()), fmt.Sprintf("msg-%d", received); got != want {
+					t.Fatalf("Expected %q; got %q", want, got)
+				}
+				received++
+			case <-ctx.Done():
+				t.Fatal("Fetch did not close after cancellation")
+			}
+		}
+	})
+}
+
+// consumerLostTest runs a client against a server that can lose its
+// JetStream state. The client's reconnects are held back until ready is
+// closed, so the test decides what exists when the client is back.
+type consumerLostTest struct {
+	inst      *testservice.Instance
+	ready     chan struct{}
+	js        jetstream.JetStream
+	streamCfg jetstream.StreamConfig
+	consCfg   jetstream.ConsumerConfig
+	cons      jetstream.Consumer
+}
+
+func setupConsumerLostTest(t *testing.T) *consumerLostTest {
+	t.Helper()
+	inst := newTester(t).CreateServer(t, true)
+	t.Cleanup(func() { inst.Destroy(t) })
+
+	ready := make(chan struct{})
+	nc := dialInstance(t, inst,
+		nats.MaxReconnects(-1),
+		nats.CustomReconnectDelay(func(int) time.Duration {
+			<-ready
+			return 0
+		}),
+	)
+	js := newJetStream(t, nc)
+	ctx := newTesterCtx(t, 10*time.Second)
+
+	tc := &consumerLostTest{
+		inst:      inst,
+		ready:     ready,
+		js:        js,
+		streamCfg: jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}},
+		consCfg:   jetstream.ConsumerConfig{Durable: "worker", AckPolicy: jetstream.AckExplicitPolicy},
+	}
+	stream, err := js.CreateStream(ctx, tc.streamCfg)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	tc.cons, err = stream.CreateOrUpdateConsumer(ctx, tc.consCfg)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	return tc
+}
+
+// restart restarts the server on an empty store directory, so streams and
+// consumers are gone. With recreateStream, the stream is created again. The
+// client stays disconnected until tc.ready is closed. It returns a new
+// connection to the server.
+func (tc *consumerLostTest) restart(t *testing.T, recreateStream bool) *nats.Conn {
+	t.Helper()
+	srv := tc.inst.Servers[0]
+	tc.inst.StopServer(t, srv)
+	tc.inst.UpdateServer(t, srv, testservice.WithJetStream(`store_dir: "{{.StoreDir}}/wiped"`))
+	tc.inst.StartServer(t, srv)
+	nc := dialInstance(t, tc.inst)
+	if recreateStream {
+		if _, err := newJetStream(t, nc).CreateStream(newTesterCtx(t, 10*time.Second), tc.streamCfg); err != nil {
+			t.Fatalf("Unexpected error recreating stream: %v", err)
+		}
+	}
+	return nc
+}
+
+// wipe is restart followed by letting the client reconnect. It returns a
+// JetStream on a new connection.
+func (tc *consumerLostTest) wipe(t *testing.T, recreateStream bool) jetstream.JetStream {
+	t.Helper()
+	nc := tc.restart(t, recreateStream)
+	close(tc.ready)
+	return newJetStream(t, nc)
+}
+
+// recreateConsumer creates the consumer again under the same name and
+// publishes a message for it.
+func (tc *consumerLostTest) recreateConsumer(t *testing.T, admin jetstream.JetStream) {
+	t.Helper()
+	ctx := newTesterCtx(t, 10*time.Second)
+	if _, err := admin.CreateOrUpdateConsumer(ctx, tc.streamCfg.Name, tc.consCfg); err != nil {
+		t.Fatalf("Unexpected error recreating consumer: %v", err)
+	}
+	if _, err := admin.Publish(ctx, "orders.1", []byte("back")); err != nil {
+		t.Fatalf("Unexpected error publishing: %v", err)
+	}
+}
+
+// waitForErr waits for want on errs, failing if Consume closes first. It
+// returns the errors received before want.
+func waitForErr(t *testing.T, errs <-chan error, closed <-chan struct{}, want error) []error {
+	t.Helper()
+	var before []error
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case err := <-errs:
+			if errors.Is(err, want) {
+				return before
+			}
+			before = append(before, err)
+		case <-closed:
+			t.Fatalf("Consume closed before reporting %v; errors seen: %v", want, before)
+		case <-deadline:
+			t.Fatalf("Timeout waiting for %v; errors seen: %v", want, before)
+		}
+	}
+}
+
+func TestPullConsumerConsumeMissingResource(t *testing.T) {
+	consume := func(t *testing.T, tc *consumerLostTest, msgs chan<- jetstream.Msg, opts ...jetstream.PullConsumeOpt) (jetstream.ConsumeContext, <-chan error) {
+		t.Helper()
+		errs := make(chan error, 100)
+		opts = append(opts,
+			jetstream.PullHeartbeat(500*time.Millisecond),
+			jetstream.PullExpiry(2*time.Second),
+			jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+				select {
+				case errs <- err:
+				default:
+				}
+			}),
+		)
+		cc, err := tc.cons.Consume(func(msg jetstream.Msg) {
+			_ = msg.Ack()
+			msgs <- msg
+		}, opts...)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		t.Cleanup(cc.Stop)
+		return cc, errs
+	}
+
+	t.Run("reports and recovers when the consumer is recreated", func(t *testing.T) {
+		tc := setupConsumerLostTest(t)
+		msgs := make(chan jetstream.Msg, 10)
+		cc, errs := consume(t, tc, msgs)
+
+		admin := tc.wipe(t, true)
+		before := waitForErr(t, errs, cc.Closed(), jetstream.ErrConsumerNotFound)
+		if !slices.ContainsFunc(before, func(err error) bool { return errors.Is(err, nats.ErrNoResponders) }) {
+			t.Fatalf("Expected ErrNoResponders before ErrConsumerNotFound, got: %v", before)
+		}
+
+		tc.recreateConsumer(t, admin)
+		select {
+		case msg := <-msgs:
+			if string(msg.Data()) != "back" {
+				t.Fatalf("Unexpected message: %q", msg.Data())
+			}
+		case <-cc.Closed():
+			t.Fatalf("Consume closed after the consumer was recreated")
+		case <-time.After(10 * time.Second):
+			t.Fatalf("No message after the consumer was recreated")
+		}
+	})
+
+	t.Run("reports a missing stream", func(t *testing.T) {
+		tc := setupConsumerLostTest(t)
+		cc, errs := consume(t, tc, make(chan jetstream.Msg, 10))
+
+		tc.wipe(t, false)
+		waitForErr(t, errs, cc.Closed(), jetstream.ErrStreamNotFound)
+		select {
+		case <-cc.Closed():
+			t.Fatalf("Consume closed without AbortOnMissingResource")
+		case <-time.After(time.Second):
+		}
+	})
+
+	t.Run("stops with AbortOnMissingResource", func(t *testing.T) {
+		for _, recreateStream := range []bool{true, false} {
+			name, want := "consumer", jetstream.ErrConsumerNotFound
+			if !recreateStream {
+				name, want = "stream", jetstream.ErrStreamNotFound
+			}
+			t.Run(name, func(t *testing.T) {
+				tc := setupConsumerLostTest(t)
+				cc, errs := consume(t, tc, make(chan jetstream.Msg, 10), jetstream.AbortOnMissingResource())
+
+				tc.wipe(t, recreateStream)
+				waitForErr(t, errs, nil, want)
+				select {
+				case <-cc.Closed():
+				case <-time.After(5 * time.Second):
+					t.Fatalf("Consume did not stop after reporting %v", want)
+				}
+			})
+		}
+	})
+}
+
+func TestPullConsumerMessagesMissingResource(t *testing.T) {
+	messages := func(t *testing.T, tc *consumerLostTest, opts ...jetstream.PullMessagesOpt) jetstream.MessagesContext {
+		t.Helper()
+		opts = append(opts,
+			jetstream.PullHeartbeat(500*time.Millisecond),
+			jetstream.PullExpiry(2*time.Second),
+			jetstream.WithMessagesErrOnMissingHeartbeat(false),
+		)
+		it, err := tc.cons.Messages(opts...)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		t.Cleanup(it.Stop)
+		return it
+	}
+
+	t.Run("reports and recovers when the consumer is recreated", func(t *testing.T) {
+		tc := setupConsumerLostTest(t)
+		it := messages(t, tc)
+
+		admin := tc.wipe(t, true)
+		if _, err := it.Next(jetstream.NextMaxWait(10 * time.Second)); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+			t.Fatalf("Expected ErrConsumerNotFound, got: %v", err)
+		}
+
+		tc.recreateConsumer(t, admin)
+		msg, err := it.Next(jetstream.NextMaxWait(10 * time.Second))
+		if err != nil {
+			t.Fatalf("Unexpected error after the consumer was recreated: %v", err)
+		}
+		if string(msg.Data()) != "back" {
+			t.Fatalf("Unexpected message: %q", msg.Data())
+		}
+	})
+
+	t.Run("reports a missing stream", func(t *testing.T) {
+		tc := setupConsumerLostTest(t)
+		it := messages(t, tc)
+
+		tc.wipe(t, false)
+		if _, err := it.Next(jetstream.NextMaxWait(10 * time.Second)); !errors.Is(err, jetstream.ErrStreamNotFound) {
+			t.Fatalf("Expected ErrStreamNotFound, got: %v", err)
+		}
+		if _, err := it.Next(jetstream.NextMaxWait(100 * time.Millisecond)); errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+			t.Fatalf("Iterator closed without AbortOnMissingResource")
+		}
+	})
+
+	t.Run("stops with AbortOnMissingResource", func(t *testing.T) {
+		tc := setupConsumerLostTest(t)
+		it := messages(t, tc, jetstream.AbortOnMissingResource())
+
+		tc.wipe(t, true)
+		if _, err := it.Next(jetstream.NextMaxWait(10 * time.Second)); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+			t.Fatalf("Expected ErrConsumerNotFound, got: %v", err)
+		}
+		if _, err := it.Next(); !errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+			t.Fatalf("Expected ErrMsgIteratorClosed, got: %v", err)
+		}
+	})
+}
+
+func TestOrderedConsumerMissingResource(t *testing.T) {
+	t.Run("rejects AbortOnMissingResource", func(t *testing.T) {
+		inst := newTester(t).CreateServer(t, true)
+		t.Cleanup(func() { inst.Destroy(t) })
+		js := newJetStream(t, dialInstance(t, inst))
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		cons, err := stream.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := cons.Consume(func(jetstream.Msg) {}, jetstream.AbortOnMissingResource()); !errors.Is(err, jetstream.ErrInvalidOption) {
+			t.Fatalf("Expected ErrInvalidOption from Consume, got: %v", err)
+		}
+		// An ordered consumer is tied to one consumption mode, so use a new one.
+		cons, err = stream.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := cons.Messages(jetstream.AbortOnMissingResource()); !errors.Is(err, jetstream.ErrInvalidOption) {
+			t.Fatalf("Expected ErrInvalidOption from Messages, got: %v", err)
+		}
+	})
+
+	// The ordered consumer replaces its consumer itself, so its inner
+	// subscriptions must not send consumer info requests on a 503.
+	for _, mode := range []string{"Consume", "Messages"} {
+		t.Run("runs no check with "+mode, func(t *testing.T) {
+			inst := newTester(t).CreateServer(t, true)
+			t.Cleanup(func() { inst.Destroy(t) })
+			js := newJetStream(t, dialInstance(t, inst))
+			ctx := newTesterCtx(t, 10*time.Second)
+			if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}}); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			cons, err := js.OrderedConsumer(ctx, "ORDERS", jetstream.OrderedConsumerConfig{})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			watcher := dialInstance(t, inst)
+			pulls := watchPulls(t, watcher)
+			infoReqs := watchInfo(t, watcher)
+
+			if mode == "Consume" {
+				cc, err := cons.Consume(func(jetstream.Msg) {},
+					jetstream.PullHeartbeat(time.Second),
+					jetstream.ConsumeErrHandler(func(jetstream.ConsumeContext, error) {}))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				t.Cleanup(cc.Stop)
+			} else {
+				it, err := cons.Messages(jetstream.PullHeartbeat(time.Second))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				t.Cleanup(it.Stop)
+				go func() {
+					for {
+						_, err := it.Next()
+						if errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+							return
+						}
+						if err != nil {
+							time.Sleep(100 * time.Millisecond)
+						}
+					}
+				}()
+			}
+
+			sendStatuses(t, watcher, nextPull(t, pulls), "503", "503")
+			time.Sleep(1500 * time.Millisecond)
+			if n, _, _ := infoReqs.Pending(); n != 0 {
+				t.Fatalf("Expected no consumer info requests, got %d", n)
+			}
+		})
+	}
+}
+
+// watchPulls subscribes to the pull requests of stream ORDERS.
+func watchPulls(t *testing.T, nc *nats.Conn) *nats.Subscription {
+	t.Helper()
+	pulls, err := nc.SubscribeSync("$JS.API.CONSUMER.MSG.NEXT.ORDERS.>")
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	return pulls
+}
+
+// watchInfo subscribes to the consumer info requests of stream ORDERS.
+func watchInfo(t *testing.T, nc *nats.Conn) *nats.Subscription {
+	t.Helper()
+	infoReqs, err := nc.SubscribeSync("$JS.API.CONSUMER.INFO.ORDERS.>")
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	return infoReqs
+}
+
+// nextPull waits for a pull request and returns its reply subject.
+func nextPull(t *testing.T, pulls *nats.Subscription) string {
+	t.Helper()
+	pull, err := pulls.NextMsg(5 * time.Second)
+	if err != nil {
+		t.Fatalf("No pull request: %v", err)
+	}
+	return pull.Reply
+}
+
+// sendStatuses sends a status message with each of the given codes to a
+// pull request inbox, 10ms apart, as anything that can publish there could:
+// "503" is no responders, "100" an idle heartbeat.
+func sendStatuses(t *testing.T, nc *nats.Conn, inbox string, codes ...string) {
+	t.Helper()
+	for _, code := range codes {
+		status := &nats.Msg{Subject: inbox, Header: nats.Header{"Status": []string{code}}}
+		if err := nc.PublishMsg(status); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+}
+
+// TestPullConsumerResourceCheckTrigger checks when 503s lead to a consumer
+// info request. The test subscribes to the pull requests itself, so the
+// server never answers one with a 503, and its consumer is deleted before
+// consumption starts, so nothing else arrives: the only statuses the
+// subscription gets are the ones the test sends.
+func TestPullConsumerResourceCheckTrigger(t *testing.T) {
+	const hb = time.Second
+
+	type setup struct {
+		watcher  *nats.Conn
+		inbox    string
+		infoReqs *nats.Subscription
+		closed   <-chan struct{}
+	}
+	start := func(t *testing.T, mode string, withHandler bool, opts ...jetstream.PullConsumeOpt) setup {
+		t.Helper()
+		inst := newTester(t).CreateServer(t, true)
+		t.Cleanup(func() { inst.Destroy(t) })
+		js := newJetStream(t, dialInstance(t, inst))
+		ctx := newTesterCtx(t, 10*time.Second)
+		stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "worker"})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if err := stream.DeleteConsumer(ctx, "worker"); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		watcher := dialInstance(t, inst)
+		pulls := watchPulls(t, watcher)
+		infoReqs := watchInfo(t, watcher)
+
+		closed := make(chan struct{})
+		if mode == "Consume" {
+			opts = append(opts, jetstream.PullHeartbeat(hb), jetstream.PullExpiry(3*hb))
+			if withHandler {
+				opts = append(opts, jetstream.ConsumeErrHandler(func(jetstream.ConsumeContext, error) {}))
+			}
+			cc, err := cons.Consume(func(jetstream.Msg) {}, opts...)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			t.Cleanup(cc.Stop)
+			go func() {
+				<-cc.Closed()
+				close(closed)
+			}()
+		} else {
+			it, err := cons.Messages(jetstream.PullHeartbeat(hb), jetstream.PullExpiry(3*hb),
+				jetstream.WithMessagesErrOnMissingHeartbeat(false))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			t.Cleanup(it.Stop)
+			go func() {
+				defer close(closed)
+				for {
+					if _, err := it.Next(); errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+						return
+					}
+				}
+			}()
+		}
+		return setup{watcher, nextPull(t, pulls), infoReqs, closed}
+	}
+	// noInfoFor fails if a consumer info request arrives within d. A check
+	// sends its request within one heartbeat interval.
+	noInfoFor := func(t *testing.T, s setup, d time.Duration) {
+		t.Helper()
+		if msg, err := s.infoReqs.NextMsg(d); err == nil {
+			t.Fatalf("Unexpected consumer info request on %s", msg.Subject)
+		}
+	}
+
+	for _, mode := range []string{"Consume", "Messages"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Run("one 503 starts no check", func(t *testing.T) {
+				s := start(t, mode, true)
+				sendStatuses(t, s.watcher, s.inbox, "503")
+				noInfoFor(t, s, 3*hb/2)
+			})
+
+			t.Run("a message resets the count", func(t *testing.T) {
+				s := start(t, mode, true)
+				sendStatuses(t, s.watcher, s.inbox, "503", "100", "503")
+				noInfoFor(t, s, 3*hb/2)
+			})
+
+			t.Run("two 503s in a row start one check", func(t *testing.T) {
+				s := start(t, mode, true)
+				// 20 503s within 200ms: the second one starts the check, the
+				// rest find it running or finished less than a heartbeat
+				// interval ago.
+				sendStatuses(t, s.watcher, s.inbox, slices.Repeat([]string{"503"}, 20)...)
+				if _, err := s.infoReqs.NextMsg(hb + 500*time.Millisecond); err != nil {
+					t.Fatalf("No consumer info request within one heartbeat interval: %v", err)
+				}
+				// Once this check has ended, the next one still waits a
+				// heartbeat interval.
+				time.Sleep(100 * time.Millisecond)
+				sendStatuses(t, s.watcher, s.inbox, "503", "503")
+				noInfoFor(t, s, hb-200*time.Millisecond)
+			})
+		})
+	}
+
+	t.Run("Consume without an error handler starts no check", func(t *testing.T) {
+		s := start(t, "Consume", false)
+		sendStatuses(t, s.watcher, s.inbox, "503", "503")
+		noInfoFor(t, s, 3*hb/2)
+	})
+
+	t.Run("Consume without an error handler stops with AbortOnMissingResource", func(t *testing.T) {
+		s := start(t, "Consume", false, jetstream.AbortOnMissingResource())
+		sendStatuses(t, s.watcher, s.inbox, "503", "503")
+		select {
+		case <-s.closed:
+		case <-time.After(hb + 2*time.Second):
+			t.Fatalf("Consume did not stop")
+		}
+	})
+}
+
+// pullHoldDialer blocks the write of the nth pull request once the request
+// has been sent to the server.
+type pullHoldDialer struct {
+	nth     int32
+	pulls   atomic.Int32
+	held    chan struct{}
+	release chan struct{}
+}
+
+func (d *pullHoldDialer) Dial(network, address string) (net.Conn, error) {
+	conn, err := net.DialTimeout(network, address, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return &pullHoldConn{Conn: conn, dialer: d}, nil
+}
+
+type pullHoldConn struct {
+	net.Conn
+	dialer *pullHoldDialer
+}
+
+func (c *pullHoldConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if bytes.Contains(b, []byte("$JS.API.CONSUMER.MSG.NEXT.")) && c.dialer.pulls.Add(1) == c.dialer.nth {
+		close(c.dialer.held)
+		<-c.dialer.release
+	}
+	return n, err
+}
+
+func TestPullConsumerBatchHandledBeforePullRequestReturns(t *testing.T) {
+	const msgs = 20
+	for _, mode := range []string{"Consume", "Messages"} {
+		t.Run(mode, func(t *testing.T) {
+			withJSServerInstance(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream, inst *testservice.Instance) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}}); err != nil {
+					t.Fatal(err)
+				}
+				for range msgs {
+					if _, err := js.Publish(ctx, "FOO", []byte("msg")); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// With a batch of 4, the second pull request asks for 3 more
+				// messages after the third one was handled.
+				d := &pullHoldDialer{nth: 2, held: make(chan struct{}), release: make(chan struct{})}
+				// A write buffer this small makes every publish write to the
+				// connection before it returns.
+				nc := dialInstance(t, inst, nats.SetCustomDialer(d), nats.WriteBufferSize(1))
+				release := sync.OnceFunc(func() { close(d.release) })
+				t.Cleanup(release)
+				c, err := newJetStream(t, nc).CreateOrUpdateConsumer(ctx, "foo", jetstream.ConsumerConfig{AckPolicy: jetstream.AckNonePolicy})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				received := make(chan struct{}, msgs)
+				switch mode {
+				case "Consume":
+					cc, err := c.Consume(func(jetstream.Msg) { received <- struct{}{} }, jetstream.PullMaxMessages(4))
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(cc.Stop)
+				case "Messages":
+					it, err := c.Messages(jetstream.PullMaxMessages(4))
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(it.Stop)
+					go func() {
+						for {
+							if _, err := it.Next(); err != nil {
+								return
+							}
+							received <- struct{}{}
+						}
+					}()
+				}
+				expect := func(n int, when string) {
+					t.Helper()
+					for i := range n {
+						select {
+						case <-received:
+						case <-time.After(5 * time.Second):
+							t.Fatalf("Expected %d messages %s; got %d", n, when, i)
+						}
+					}
+				}
+
+				select {
+				case <-d.held:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Second pull request was not sent")
+				}
+				expect(7, "while the pull request is being published")
+				// Let the consumer finish with the last message, so that
+				// only the publish returning can trigger the next pull request.
+				time.Sleep(100 * time.Millisecond)
+				release()
+				expect(msgs-7, "after the pull request was published")
+			})
+		})
+	}
+}
+
+func TestPullConsumerEmptyMessageWithStatusHeader(t *testing.T) {
+	// A stream message may have its own "Status" header and no payload. It
+	// must be delivered, not taken for a status message from the server.
+	for _, test := range []struct {
+		name string
+		next func(*testing.T, jetstream.Consumer) (jetstream.Msg, error)
+	}{
+		{"fetch", func(t *testing.T, c jetstream.Consumer) (jetstream.Msg, error) {
+			batch, err := c.Fetch(1, jetstream.FetchMaxWait(2*time.Second))
+			if err != nil {
+				return nil, err
+			}
+			msg := <-batch.Messages()
+			if err := batch.Error(); err != nil {
+				return nil, err
+			}
+			return msg, nil
+		}},
+		{"next", func(t *testing.T, c jetstream.Consumer) (jetstream.Msg, error) {
+			return c.Next(jetstream.FetchMaxWait(2 * time.Second))
+		}},
+		{"messages", func(t *testing.T, c jetstream.Consumer) (jetstream.Msg, error) {
+			it, err := c.Messages()
+			if err != nil {
+				return nil, err
+			}
+			defer it.Stop()
+			return it.Next(jetstream.NextMaxWait(2 * time.Second))
+		}},
+		{"consume", func(t *testing.T, c jetstream.Consumer) (jetstream.Msg, error) {
+			msgs := make(chan jetstream.Msg, 1)
+			errs := make(chan error, 1)
+			cc, err := c.Consume(func(msg jetstream.Msg) {
+				msgs <- msg
+			}, jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+				select {
+				case errs <- err:
+				default:
+				}
+			}))
+			if err != nil {
+				return nil, err
+			}
+			defer cc.Stop()
+			select {
+			case msg := <-msgs:
+				return msg, nil
+			case err := <-errs:
+				return nil, err
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("timeout waiting for message")
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckExplicitPolicy})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := nats.NewMsg("FOO")
+				m.Header.Set("Status", "active")
+				if _, err := js.PublishMsg(ctx, m); err != nil {
+					t.Fatal(err)
+				}
+
+				msg, err := test.next(t, c)
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				if msg == nil {
+					t.Fatal("Expected a message; got none")
+				}
+				if got := msg.Headers().Get("Status"); got != "active" {
+					t.Fatalf("Expected Status header %q; got %q", "active", got)
+				}
+				if len(msg.Data()) != 0 {
+					t.Fatalf("Expected no payload; got %q", msg.Data())
+				}
+				if err := msg.Ack(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
 }

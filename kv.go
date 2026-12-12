@@ -610,7 +610,17 @@ func searchKeyValid(key string) bool {
 	if len(key) == 0 || key[0] == '.' || key[len(key)-1] == '.' || strings.Contains(key, "..") {
 		return false
 	}
-	return validSearchKeyRe.MatchString(key)
+	if !validSearchKeyRe.MatchString(key) {
+		return false
+	}
+	// Wildcards only work as whole tokens. In a token such as "foo*" or "foo>"
+	// they are literal characters, which keys can't contain, so nothing would match.
+	for _, token := range strings.Split(key, ".") {
+		if len(token) > 1 && strings.ContainsAny(token, "*>") {
+			return false
+		}
+	}
+	return true
 }
 
 // Get returns the latest value for the key.
@@ -1089,6 +1099,8 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		}
 	}
 
+	// Prefix a copy so the caller's slice is left untouched.
+	keys = slices.Clone(keys)
 	// Could be a pattern so don't check for validity as we normally do.
 	for i, key := range keys {
 		var b strings.Builder
@@ -1225,8 +1237,10 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		// if UpdatesOnly was used, mark initialization as complete
 		w.initDone = true
 	}
+	sub.mu.Unlock()
+
 	// Set us up to close when the waitForMessages func returns.
-	sub.pDone = func(_ string) {
+	sub.SetClosedHandler(func(_ string) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if w.initDoneTimer != nil {
@@ -1234,9 +1248,7 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		}
 		close(w.updates)
 		close(w.errCh)
-	}
-
-	sub.mu.Unlock()
+	})
 
 	w.sub = sub
 	return w, nil
@@ -1314,8 +1326,7 @@ func (kv *kvs) Status() (KeyValueStatus, error) {
 // KeyValueStoreNames is used to retrieve a list of key value store names
 func (js *js) KeyValueStoreNames() <-chan string {
 	ch := make(chan string)
-	l := &streamNamesLister{js: js}
-	l.js.opts.streamListSubject = fmt.Sprintf(kvSubjectsTmpl, "*")
+	l := &streamNamesLister{js: js.listContext(fmt.Sprintf(kvSubjectsTmpl, "*"))}
 	go func() {
 		defer close(ch)
 		for l.Next() {
@@ -1334,8 +1345,7 @@ func (js *js) KeyValueStoreNames() <-chan string {
 // KeyValueStores is used to retrieve a list of key value store statuses
 func (js *js) KeyValueStores() <-chan KeyValueStatus {
 	ch := make(chan KeyValueStatus)
-	l := &streamLister{js: js}
-	l.js.opts.streamListSubject = fmt.Sprintf(kvSubjectsTmpl, "*")
+	l := &streamLister{js: js.listContext(fmt.Sprintf(kvSubjectsTmpl, "*"))}
 	go func() {
 		defer close(ch)
 		for l.Next() {

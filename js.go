@@ -727,7 +727,7 @@ func (js *js) newAsyncReply() string {
 	}
 	if js.connStatusCh == nil {
 		js.connStatusCh = js.nc.StatusChanged(RECONNECTING, CLOSED)
-		go js.resetPendingAcksOnReconnect()
+		go js.resetPendingAcksOnReconnect(js.connStatusCh)
 	}
 	var sb strings.Builder
 	sb.Grow(len(js.rpre) + aReplyTokensize)
@@ -749,10 +749,7 @@ func (js *js) newAsyncReply() string {
 	return sb.String()
 }
 
-func (js *js) resetPendingAcksOnReconnect() {
-	js.mu.Lock()
-	connStatusCh := js.connStatusCh
-	js.mu.Unlock()
+func (js *js) resetPendingAcksOnReconnect(connStatusCh <-chan Status) {
 	for {
 		newStatus, ok := <-connStatusCh
 		if !ok || newStatus == CLOSED {
@@ -854,7 +851,21 @@ func (js *js) getPAF(id string) *pubAckFuture {
 func (js *js) clearPAF(id string) {
 	js.mu.Lock()
 	delete(js.pafs, id)
+	// Check on anyone stalled and waiting.
+	if js.stc != nil && len(js.pafs) < js.opts.maxpa {
+		close(js.stc)
+		js.stc = nil
+	}
+	// Check on anyone waiting on done status.
+	var dch chan struct{}
+	if js.dch != nil && len(js.pafs) == 0 {
+		dch = js.dch
+		js.dch = nil
+	}
 	js.mu.Unlock()
+	if dch != nil {
+		close(dch)
+	}
 }
 
 // PublishAsyncPending returns how many PubAckFutures are pending.
@@ -946,6 +957,14 @@ func (js *js) handleAsyncReply(m *Msg) {
 				}))
 				if err != nil {
 					js.mu.Lock()
+					// A reconnect may have cleared the paf meanwhile.
+					if _, ok := js.pafs[id]; !ok {
+						js.mu.Unlock()
+						return
+					}
+					delete(js.pafs, id)
+					closeStc()
+					defer closeDchFn()()
 					doErr(err)
 				}
 			})
@@ -1103,11 +1122,11 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 		if js.opts.ackTimeout > 0 {
 			paf.timeout = time.AfterFunc(js.opts.ackTimeout, func() {
 				js.mu.Lock()
-				defer js.mu.Unlock()
 
 				if _, ok := js.pafs[id]; !ok {
 					// paf has already been resolved
 					// while waiting for the lock
+					js.mu.Unlock()
 					return
 				}
 
@@ -1120,21 +1139,27 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 					js.stc = nil
 				}
 
+				// check on anyone one waiting on done status.
+				var dch chan struct{}
+				if js.dch != nil && len(js.pafs) == 0 {
+					dch = js.dch
+					js.dch = nil
+				}
+
 				// send error to user
 				paf.err = ErrAsyncPublishTimeout
 				if paf.errCh != nil {
 					paf.errCh <- paf.err
 				}
 
-				// call error callback if set
-				if js.opts.aecb != nil {
-					js.opts.aecb(js, paf.msg, ErrAsyncPublishTimeout)
+				// call error callback if set, without holding the lock
+				cb := js.opts.aecb
+				js.mu.Unlock()
+				if cb != nil {
+					cb(js, paf.msg, ErrAsyncPublishTimeout)
 				}
-
-				// check on anyone one waiting on done status.
-				if js.dch != nil && len(js.pafs) == 0 {
-					close(js.dch)
-					js.dch = nil
+				if dch != nil {
+					close(dch)
 				}
 			})
 		}
@@ -1150,7 +1175,10 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 		return nil, err
 	}
 	if err := js.nc.publish(m.Subject, reply, false, hdr, m.Data); err != nil {
-		js.clearPAF(id)
+		// On retry, handleAsyncReply removes the paf after handling the error.
+		if o.pafRetry == nil {
+			js.clearPAF(id)
+		}
 		return nil, err
 	}
 
@@ -3073,8 +3101,11 @@ func checkMsg(msg *Msg, checkSts, isNoWait bool) (usrMsg bool, err error) {
 	// Assume user message
 	usrMsg = true
 
-	// If payload or no header, consider this a user message
-	if len(msg.Data) > 0 || len(msg.Header) == 0 {
+	// If payload or no header, consider this a user message. So is a message
+	// with a reply subject: the server sends status messages without one, but
+	// a stream message always carries its ack subject, even if it has its own
+	// "Status" header and no payload.
+	if len(msg.Data) > 0 || len(msg.Header) == 0 || msg.Reply != _EMPTY_ {
 		return
 	}
 	// Look for status header

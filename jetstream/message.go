@@ -471,8 +471,11 @@ func (m *jetStreamMsg) checkReply() error {
 // If the status header is present, it returns an appropriate error based
 // on the status code (404, etc.)
 func checkMsg(msg *nats.Msg) (bool, error) {
-	// If payload or no header, consider this a user message
-	if len(msg.Data) > 0 || len(msg.Header) == 0 {
+	// If payload or no header, consider this a user message. So is a message
+	// with a reply subject: the server sends status messages without one, but
+	// a stream message always carries its ack subject, even if it has its own
+	// "Status" header and no payload.
+	if len(msg.Data) > 0 || len(msg.Header) == 0 || msg.Reply != "" {
 		return true, nil
 	}
 	// Look for status header

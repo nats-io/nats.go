@@ -45,7 +45,7 @@ func TestJetStreamReconnectErrorCallback(t *testing.T) {
 			}
 			called <- struct{}{}
 		}
-		go js.resetPendingAcksOnReconnect()
+		go js.resetPendingAcksOnReconnect(js.publisher.connStatusCh)
 		defer func() {
 			close(js.publisher.connStatusCh)
 			synctest.Wait()
@@ -63,6 +63,37 @@ func TestJetStreamReconnectErrorCallback(t *testing.T) {
 			t.Fatal("PublishAsyncComplete was not closed after the error callback returned")
 		}
 	})
+}
+
+func TestJetStreamReconnectWatcherCleanup(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reuse=%v", reuse), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				nc := &nats.Conn{}
+				js := &jetStream{conn: nc, publisher: &jetStreamClient{}}
+				js.publisher.connStatusCh = nc.StatusChanged(nats.RECONNECTING, nats.CLOSED)
+				connStatusCh := js.publisher.connStatusCh
+
+				// Cleanup can finish before the reconnect watcher starts running.
+				js.CleanupPublisher()
+				if reuse {
+					js.publisher.connStatusCh = nc.StatusChanged(nats.RECONNECTING, nats.CLOSED)
+					defer js.CleanupPublisher()
+				}
+				stopped := make(chan struct{})
+				go func() {
+					js.resetPendingAcksOnReconnect(connStatusCh)
+					close(stopped)
+				}()
+				synctest.Wait()
+				select {
+				case <-stopped:
+				default:
+					t.Error("Reconnect watcher did not exit after publisher cleanup")
+				}
+			})
+		})
+	}
 }
 
 func TestMessageMetadata(t *testing.T) {
@@ -455,7 +486,7 @@ func TestPullConsumer_checkPending(t *testing.T) {
 	tests := []struct {
 		name                string
 		givenSub            *pullSubscription
-		fetchInProgress     bool
+		requestQueued       bool
 		shouldSend          bool
 		expectedPullRequest *pullRequest
 		expectedPendingMsgs int
@@ -494,7 +525,7 @@ func TestPullConsumer_checkPending(t *testing.T) {
 			},
 		},
 		{
-			name:                "pending msgs below threshold but PR in progress",
+			name:                "pending msgs below threshold but pull request queued",
 			expectedPendingMsgs: 4,
 			givenSub: &pullSubscription{
 				pending: pendingMsgs{
@@ -505,8 +536,8 @@ func TestPullConsumer_checkPending(t *testing.T) {
 					MaxMessages:       10,
 				},
 			},
-			fetchInProgress: true,
-			shouldSend:      false,
+			requestQueued: true,
+			shouldSend:    false,
 		},
 		{
 			name:                "pending bytes below threshold, send pull request",
@@ -543,7 +574,7 @@ func TestPullConsumer_checkPending(t *testing.T) {
 			shouldSend: false,
 		},
 		{
-			name:                "pending bytes below threshold, fetch in progress, no pull request",
+			name:                "pending bytes below threshold, pull request queued, no pull request",
 			expectedPendingMsgs: 0,
 			givenSub: &pullSubscription{
 				pending: pendingMsgs{
@@ -554,8 +585,8 @@ func TestPullConsumer_checkPending(t *testing.T) {
 					MaxBytes:       1000,
 				},
 			},
-			fetchInProgress: true,
-			shouldSend:      false,
+			requestQueued: true,
+			shouldSend:    false,
 		},
 		{
 			name:                "StopAfter set, pending msgs below StopAfter, send pull request",
@@ -624,11 +655,23 @@ func TestPullConsumer_checkPending(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if test.requestQueued {
+				// Room for a second request, so that a wrongly sent one
+				// fails the test instead of blocking it.
+				queue := make(chan *pullRequest, 2)
+				queue <- &pullRequest{}
+				test.givenSub.fetchNext = queue
+				test.givenSub.checkPending()
+				if got := test.givenSub.pending.msgCount; got != test.expectedPendingMsgs {
+					t.Errorf("pending message count: got %d, want %d", got, test.expectedPendingMsgs)
+				}
+				if len(queue) != 1 {
+					t.Fatal("Unexpected pull request")
+				}
+				return
+			}
 			prChan := make(chan *pullRequest, 1)
 			test.givenSub.fetchNext = prChan
-			if test.fetchInProgress {
-				test.givenSub.fetchInProgress.Store(1)
-			}
 			errs := make(chan error, 1)
 			ok := make(chan struct{}, 1)
 			go func() {
@@ -761,9 +804,9 @@ func TestPullSubscriptionDrainConcurrentWithNext(t *testing.T) {
 			msgs:        make(chan *nats.Msg, buffered),
 			done:        make(chan struct{}),
 			consumeOpts: &consumeOpts{},
+			// Nothing serves pull requests here, so none may become due.
+			pending: pendingMsgs{msgCount: buffered},
 		}
-		// Nothing serves pull requests here.
-		sub.fetchInProgress.Store(1)
 		for range buffered {
 			sub.msgs <- &nats.Msg{Subject: "foo", Data: []byte("x")}
 		}
@@ -939,6 +982,13 @@ func TestKV_searchKeyValid(t *testing.T) {
 		{key: ".", ok: false},
 		{key: ".foo", ok: false},
 		{key: "foo.", ok: false},
+		{key: "*.>", ok: true},
+		{key: "foo*", ok: false},
+		{key: "*foo", ok: false},
+		{key: "foo.b*r", ok: false},
+		{key: "**", ok: false},
+		{key: "foo>", ok: false},
+		{key: "foo.>>", ok: false},
 	}
 
 	for _, test := range tests {
@@ -1013,4 +1063,33 @@ func TestSerialNumberFromConsumer(t *testing.T) {
 			t.Fatalf("Expected no allocations; got: %v", allocs)
 		}
 	})
+}
+
+func TestPushSubscriptionHeartbeatTimerDoesNotBlockStop(t *testing.T) {
+	nc := &nats.Conn{}
+	sub := &pushSubscription{
+		errs:              make(chan error, 1),
+		conn:              nc,
+		done:              make(chan struct{}),
+		connStatusChanged: nc.StatusChanged(nats.CONNECTED, nats.RECONNECTING),
+		consumeOpts:       &pushConsumeOpts{},
+	}
+	sub.errs <- ErrNoHeartbeat
+	sub.hbMonitor = sub.scheduleHeartbeatCheck(10 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		sub.Lock()
+		close(sub.done)
+		sub.release()
+		sub.Unlock()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat timer callback deadlocked waiting on full errs channel while holding lock")
+	}
 }

@@ -1722,6 +1722,44 @@ func TestPublishAsyncRetry(t *testing.T) {
 	}
 }
 
+func TestPublishAsyncRetryConnClosed(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		// No stream listens on "foo", so the first attempt gets a no
+		// responders reply and a retry is scheduled.
+		ack, err := js.PublishAsync("foo", []byte("hello"),
+			jetstream.WithRetryAttempts(1),
+			jetstream.WithRetryWait(300*time.Millisecond))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		publishComplete := js.PublishAsyncComplete()
+		// The retry fails to publish on the closed connection.
+		nc.Close()
+
+		select {
+		case <-publishComplete:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Did not receive completion signal")
+		}
+		select {
+		case err := <-ack.Err():
+			if !errors.Is(err, nats.ErrConnectionClosed) {
+				t.Fatalf("Expected error: %v; got: %v", nats.ErrConnectionClosed, err)
+			}
+		default:
+			t.Fatalf("Expected ack error once publish is complete")
+		}
+		if n := js.PublishAsyncPending(); n != 0 {
+			t.Fatalf("Expected no pending acks; got: %d", n)
+		}
+	})
+}
+
 func TestPublishAsyncRetryInErrHandler(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn, _ jetstream.JetStream) {
 		streamCreated := make(chan struct{})
@@ -1833,6 +1871,58 @@ func TestPublishAsyncAckTimeout(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 			t.Fatalf("Did not receive completion signal")
 		}
+	})
+}
+
+func TestPublishAsyncAckTimeoutRepublishInErrHandler(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, _ jetstream.JetStream) {
+		var once sync.Once
+		republished := make(chan error, 1)
+		js, err := jetstream.New(nc,
+			jetstream.WithPublishAsyncTimeout(50*time.Millisecond),
+			jetstream.WithPublishAsyncErrHandler(func(js jetstream.JetStream, m *nats.Msg, e error) {
+				if !errors.Is(e, jetstream.ErrAsyncPublishTimeout) {
+					return
+				}
+				once.Do(func() {
+					_, err := js.PublishMsgAsync(&nats.Msg{Subject: m.Subject, Data: []byte("republished")})
+					republished <- err
+				})
+			}),
+		)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		ctx := newTesterCtx(t, 5*time.Second)
+		s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}, NoAck: true})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		if _, err := js.PublishAsync("FOO.A", []byte("hello")); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		select {
+		case err := <-republished:
+			if err != nil {
+				t.Fatalf("Unexpected error republishing: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Republish from error handler deadlocked")
+		}
+
+		checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+			msg, err := s.GetLastMsgForSubject(ctx, "FOO.A")
+			if err != nil {
+				return err
+			}
+			if string(msg.Data) != "republished" {
+				return fmt.Errorf("expected last message %q; got %q", "republished", msg.Data)
+			}
+			return nil
+		})
 	})
 }
 

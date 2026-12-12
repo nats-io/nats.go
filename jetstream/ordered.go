@@ -104,7 +104,7 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 	c.stopAfter = max(consumeOpts.StopAfter, 0)
 	c.deliveredMessages = 0
 	// Preserve the resolved heartbeat when creating the pull consumer.
-	opts = append(opts, PullHeartbeat(consumeOpts.Heartbeat), consumeReconnectNotify())
+	opts = append(opts, PullHeartbeat(consumeOpts.Heartbeat), consumeReconnectNotify(), noResourceCheck())
 	// innerOpts returns the options for the inner pull subscription of the
 	// current serial. Lock should be held when calling it.
 	innerOpts := func() []PullConsumeOpt {
@@ -163,9 +163,27 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 	c.currentSub = cc.(*pullSubscription)
 
 	go func() {
+		// Replacing a consumer that no pull reached waits first, or pulls
+		// that can never reach a consumer would spin on resets. The wait
+		// is outside the lock, so it does not hold up Stop.
+		var delay time.Duration
 		for {
 			select {
 			case <-c.doReset:
+				c.Lock()
+				reached := c.currentSub.reachedConsumer.Load()
+				c.Unlock()
+				if reached {
+					delay = 0
+				} else {
+					delay = min(max(2*delay, time.Second), 10*time.Second)
+					select {
+					case <-time.After(delay):
+					case <-sub.done:
+						continue
+					}
+				}
+				// The old consumer can still deliver during the wait.
 				c.Lock()
 				done := c.stopAfter > 0 && c.deliveredMessages >= c.stopAfter
 				c.Unlock()
@@ -262,7 +280,8 @@ func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, er
 	opts = append(opts,
 		PullHeartbeat(consumeOpts.Heartbeat),
 		WithMessagesErrOnMissingHeartbeat(true),
-		messagesReconnectNotify())
+		messagesReconnectNotify(),
+		noResourceCheck())
 	c.stopAfter = max(consumeOpts.StopAfter, 0)
 	c.deliveredMessages = 0
 	c.userErrHandler = consumeOpts.ErrHandler
@@ -606,6 +625,7 @@ func (c *orderedConsumer) getConsumerConfig() *ConsumerConfig {
 		DeliverPolicy:     DeliverByStartSequencePolicy,
 		OptStartSeq:       nextSeq,
 		AckPolicy:         AckNonePolicy,
+		ReplayPolicy:      c.cfg.ReplayPolicy,
 		InactiveThreshold: 5 * time.Minute,
 		Replicas:          1,
 		HeadersOnly:       c.cfg.HeadersOnly,
@@ -662,6 +682,16 @@ func messagesReconnectNotify() PullMessagesOpt {
 	})
 }
 
+// noResourceCheck turns off the check for a missing consumer or stream on the
+// inner pull subscriptions, since the ordered consumer replaces its consumer
+// on its own.
+func noResourceCheck() pullOptFunc {
+	return pullOptFunc(func(opts *consumeOpts) error {
+		opts.noResourceCheck = true
+		return nil
+	})
+}
+
 // Info returns information about the ordered consumer.
 // Note that this method will fetch the latest instance of the
 // consumer from the server, which can be deleted by the library at any time.
@@ -670,6 +700,10 @@ func (c *orderedConsumer) Info(ctx context.Context) (*ConsumerInfo, error) {
 	defer c.Unlock()
 	if c.currentConsumer == nil {
 		return nil, ErrOrderedConsumerNotCreated
+	}
+	ctx, cancel := c.js.wrapContextWithoutDeadline(ctx)
+	if cancel != nil {
+		defer cancel()
 	}
 	infoSubject := fmt.Sprintf(apiConsumerInfoT, c.stream, c.currentConsumer.name)
 	var resp consumerInfoResponse

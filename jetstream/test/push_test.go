@@ -466,3 +466,57 @@ func TestPushConsumerConsume_WithQueue(t *testing.T) {
 		}
 	})
 }
+
+func TestPushConsumerErrHandlerStopNoDeadlock(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+		s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		c, err := s.CreatePushConsumer(ctx, jetstream.ConsumerConfig{
+			DeliverSubject: nats.NewInbox(),
+			IdleHeartbeat:  100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		errCh := make(chan error, 1)
+		cc, err := c.Consume(
+			func(jetstream.Msg) {},
+			jetstream.ConsumeErrHandler(func(consumeCtx jetstream.ConsumeContext, err error) {
+				if errors.Is(err, jetstream.ErrNoHeartbeat) {
+					consumeCtx.Stop()
+					select {
+					case errCh <- err:
+					default:
+					}
+				}
+			}),
+		)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer cc.Stop()
+
+		if err := s.DeleteConsumer(ctx, c.CachedInfo().Name); err != nil {
+			t.Fatalf("Unexpected error deleting consumer: %v", err)
+		}
+
+		select {
+		case got := <-errCh:
+			if !errors.Is(got, jetstream.ErrNoHeartbeat) {
+				t.Fatalf("Expected ErrNoHeartbeat, got %v", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Timed out waiting for ErrNoHeartbeat in ConsumeErrHandler")
+		}
+
+		select {
+		case <-cc.Closed():
+		case <-time.After(5 * time.Second):
+			t.Fatal("Timed out waiting for ConsumeContext.Closed() after Stop() in ErrHandler")
+		}
+	})
+}

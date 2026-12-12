@@ -586,6 +586,16 @@ func TestKeyValueWatch(t *testing.T) {
 			_, err = kv.Watch(ctx, "a..b.c")
 			expectErr(t, err, jetstream.ErrInvalidKey)
 
+			// wildcards that are part of a token would only match literally
+			_, err = kv.Watch(ctx, "foo*")
+			expectErr(t, err, jetstream.ErrInvalidKey)
+
+			_, err = kv.Watch(ctx, "foo>")
+			expectErr(t, err, jetstream.ErrInvalidKey)
+
+			_, err = kv.ListKeysFiltered(ctx, "foo.b*")
+			expectErr(t, err, jetstream.ErrInvalidKey)
+
 			// conflicting options
 			_, err = kv.Watch(ctx, "foo", jetstream.IncludeHistory(), jetstream.UpdatesOnly())
 			expectErr(t, err, jetstream.ErrInvalidOption)
@@ -682,6 +692,64 @@ func TestKeyValueWatchContext(t *testing.T) {
 			t.Errorf("Expected invalid subscription, got: %v", err)
 		}
 	})
+}
+
+func TestKeyValueWatchStopWithFullBuffer(t *testing.T) {
+	for _, cancelContext := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel context %v", cancelContext), func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "WATCHSTOP"})
+				expectOk(t, err)
+
+				watchCtx, cancelWatch := context.WithCancel(ctx)
+				defer cancelWatch()
+				watcher, err := kv.WatchAll(watchCtx)
+				expectOk(t, err)
+				defer watcher.Stop()
+
+				// Nothing reads the updates, so the watcher blocks on a full channel.
+				updates := watcher.Updates()
+				for i := range cap(updates) + 1 {
+					_, err := kv.PutString(ctx, fmt.Sprintf("key.%d", i), "value")
+					expectOk(t, err)
+				}
+				checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+					if len(updates) < cap(updates) {
+						return errors.New("updates channel is not full")
+					}
+					return nil
+				})
+				// Let the watcher block on the entry that does not fit.
+				time.Sleep(250 * time.Millisecond)
+
+				if cancelContext {
+					cancelWatch()
+				} else {
+					expectOk(t, watcher.Stop())
+				}
+
+				// A watcher still blocked on that entry would deliver it now.
+				var received int
+				for {
+					select {
+					case _, ok := <-updates:
+						if !ok {
+							if received != cap(updates) {
+								t.Fatalf("Expected %d updates before the channel closed, got %d", cap(updates), received)
+							}
+							return
+						}
+						received++
+					case <-time.After(2 * time.Second):
+						t.Fatal("Updates channel was not closed")
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestKeyValueWatchContextUpdates(t *testing.T) {
@@ -1092,11 +1160,15 @@ func TestListKeysFiltered(t *testing.T) {
 			}
 		}
 
+		// The caller's filters must not be modified.
+		if filters[0] != "apple" {
+			t.Fatalf("Expected filters to be unchanged, got %q", filters)
+		}
+
 		// delete apple so we can ensure we do not see it later after another filtered search
 		err = kv.Delete(ctx, "apple")
 		expectOk(t, err)
 
-		filters = []string{"apple"}
 		keyLister, err = kv.ListKeysFiltered(ctx, filters...)
 		expectOk(t, err)
 
@@ -1109,6 +1181,76 @@ func TestListKeysFiltered(t *testing.T) {
 			t.Fatalf("Expected 0 deleted keys, but %d was found", len(filteredKeys))
 		}
 	})
+}
+
+func TestKeyValueListKeysStopWithFullBuffer(t *testing.T) {
+	listers := map[string]func(context.Context, jetstream.KeyValue) (jetstream.KeyLister, error){
+		"ListKeys": func(ctx context.Context, kv jetstream.KeyValue) (jetstream.KeyLister, error) {
+			return kv.ListKeys(ctx)
+		},
+		"ListKeysFiltered": func(ctx context.Context, kv jetstream.KeyValue) (jetstream.KeyLister, error) {
+			return kv.ListKeysFiltered(ctx, "key.>")
+		},
+	}
+	for name, list := range listers {
+		for _, cancelContext := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s cancel context %v", name, cancelContext), func(t *testing.T) {
+				withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+					ctx := newTesterCtx(t, 10*time.Second)
+
+					kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "LISTSTOP"})
+					expectOk(t, err)
+
+					// One more key than the lister can buffer.
+					const numKeys = 257
+					for i := range numKeys {
+						_, err := kv.PutString(ctx, fmt.Sprintf("key.%d", i), "value")
+						expectOk(t, err)
+					}
+
+					listCtx, cancelList := context.WithCancel(ctx)
+					defer cancelList()
+					lister, err := list(listCtx, kv)
+					expectOk(t, err)
+					defer func() { _ = lister.Stop() }()
+
+					// Nothing reads the keys, so the lister blocks on a full channel.
+					keys := lister.Keys()
+					checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+						if len(keys) < cap(keys) {
+							return errors.New("keys channel is not full")
+						}
+						return nil
+					})
+					// Let the lister block on the key that does not fit.
+					time.Sleep(250 * time.Millisecond)
+
+					if cancelContext {
+						cancelList()
+					} else {
+						expectOk(t, lister.Stop())
+					}
+
+					// A lister still blocked on that key would deliver it now.
+					var received int
+					for {
+						select {
+						case _, ok := <-keys:
+							if !ok {
+								if received != cap(keys) {
+									t.Fatalf("Expected %d keys before the channel closed, got %d", cap(keys), received)
+								}
+								return
+							}
+							received++
+						case <-time.After(2 * time.Second):
+							t.Fatal("Keys channel was not closed")
+						}
+					}
+				})
+			})
+		}
+	}
 }
 
 func contains(slice []string, key string) bool {
@@ -1383,6 +1525,101 @@ func TestListKeyValueStores(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestListKeyValueStoresStopsWhenContextDone(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		for i := 0; i < 3; i++ {
+			_, err := js.CreateKeyValue(context.Background(), jetstream.KeyValueConfig{Bucket: fmt.Sprintf("KVS_%d", i)})
+			expectOk(t, err)
+		}
+
+		t.Run("names", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			kvNames := js.KeyValueStoreNames(ctx)
+			// Read one name, then stop reading and cancel the context.
+			<-kvNames.Name()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case name, ok := <-kvNames.Name():
+				if ok {
+					t.Fatalf("Expected no more names after the context is done; got %q", name)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the names list to be closed")
+			}
+			if !errors.Is(kvNames.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, kvNames.Error())
+			}
+		})
+
+		t.Run("statuses", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			kvs := js.KeyValueStores(ctx)
+			// Read one status, then stop reading and cancel the context.
+			<-kvs.Status()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case status, ok := <-kvs.Status():
+				if ok {
+					t.Fatalf("Expected no more statuses after the context is done; got %q", status.Bucket())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the status list to be closed")
+			}
+			if !errors.Is(kvs.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, kvs.Error())
+			}
+		})
+
+		t.Run("names without a deadline", func(t *testing.T) {
+			js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+			expectOk(t, err)
+			list := js.KeyValueStoreNames(context.Background())
+			// Read one entry, then stop reading. The default timeout must end the lister.
+			<-list.Name()
+			time.Sleep(500 * time.Millisecond)
+
+			select {
+			case _, ok := <-list.Name():
+				if ok {
+					t.Fatal("Expected no more entries after the default timeout")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the list to be closed")
+			}
+			if !errors.Is(list.Error(), context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, list.Error())
+			}
+		})
+
+		t.Run("statuses without a deadline", func(t *testing.T) {
+			js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+			expectOk(t, err)
+			list := js.KeyValueStores(context.Background())
+			// Read one entry, then stop reading. The default timeout must end the lister.
+			<-list.Status()
+			time.Sleep(500 * time.Millisecond)
+
+			select {
+			case _, ok := <-list.Status():
+				if ok {
+					t.Fatal("Expected no more entries after the default timeout")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the list to be closed")
+			}
+			if !errors.Is(list.Error(), context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, list.Error())
+			}
+		})
+	})
 }
 
 func TestKeyValueMirrorCrossDomains(t *testing.T) {

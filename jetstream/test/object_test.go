@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,6 +236,83 @@ func TestGetObjectDigestMismatch(t *testing.T) {
 		_, err = io.ReadAll(res)
 		expectErr(t, err, jetstream.ErrDigestMismatch)
 		expectErr(t, res.Error(), jetstream.ErrDigestMismatch)
+	})
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestPutObjectStreamUnavailableDuringChunk(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "FOO"})
+		expectOk(t, err)
+		stream, err := js.Stream(ctx, "OBJ_FOO")
+		expectOk(t, err)
+		cfg := stream.CachedInfo().Config
+
+		// The first chunk is published while the stream is gone, so it gets
+		// no responders; the second chunk is read after the stream is back.
+		chunks := []string{"first", "second"}
+		reads := 0
+		r := readerFunc(func(p []byte) (int, error) {
+			switch reads {
+			case 0:
+				expectOk(t, js.DeleteStream(ctx, cfg.Name))
+			case 1:
+				_, err := js.CreateStream(ctx, cfg)
+				expectOk(t, err)
+			default:
+				return 0, io.EOF
+			}
+			n := copy(p, chunks[reads])
+			reads++
+			return n, nil
+		})
+
+		_, err = obs.Put(ctx, jetstream.ObjectMeta{Name: "A"}, r)
+		if err != nil {
+			_, err = obs.GetInfo(ctx, "A")
+			expectErr(t, err, jetstream.ErrObjectNotFound)
+			return
+		}
+		data, err := obs.GetBytes(ctx, "A")
+		expectOk(t, err)
+		if string(data) != "firstsecond" {
+			t.Fatalf("Expected result: 'firstsecond'; got: %q", data)
+		}
+	})
+}
+
+func TestPutObjectRefusedLastChunkKeepsPreviousVersion(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "FOO", MaxBytes: 1 << 20})
+		expectOk(t, err)
+
+		first := bytes.Repeat([]byte("1"), 300<<10)
+		firstInfo, err := obs.PutBytes(ctx, "A", first)
+		expectOk(t, err)
+
+		// 6 chunks: the first 5 fit into MaxBytes, the last one is refused.
+		_, err = obs.PutBytes(ctx, "A", bytes.Repeat([]byte("2"), 768<<10))
+		if err == nil {
+			t.Fatalf("Expected an error when the last chunk is refused")
+		}
+
+		info, err := obs.GetInfo(ctx, "A")
+		expectOk(t, err)
+		if info.NUID != firstInfo.NUID {
+			t.Fatalf("Expected the previous version %q to stay; got %q", firstInfo.NUID, info.NUID)
+		}
+		data, err := obs.GetBytes(ctx, "A")
+		expectOk(t, err)
+		if !bytes.Equal(data, first) {
+			t.Fatalf("Expected the previous version's data")
+		}
 	})
 }
 
@@ -732,6 +810,106 @@ func TestObjectWatch(t *testing.T) {
 	})
 }
 
+func TestObjectWatchStopWithFullBuffer(t *testing.T) {
+	for _, cancelContext := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel context %v", cancelContext), func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+
+				obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "WATCHSTOP"})
+				expectOk(t, err)
+
+				watchCtx, cancelWatch := context.WithCancel(ctx)
+				defer cancelWatch()
+				watcher, err := obs.Watch(watchCtx, jetstream.UpdatesOnly())
+				expectOk(t, err)
+				defer watcher.Stop()
+
+				// Nothing reads the updates, so the watcher blocks on a full channel.
+				updates := watcher.Updates()
+				for i := range cap(updates) + 1 {
+					_, err := obs.PutString(ctx, fmt.Sprintf("obj.%d", i), "value")
+					expectOk(t, err)
+				}
+				checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+					if len(updates) < cap(updates) {
+						return errors.New("updates channel is not full")
+					}
+					return nil
+				})
+				// Let the watcher block on the entry that does not fit.
+				time.Sleep(250 * time.Millisecond)
+
+				if cancelContext {
+					cancelWatch()
+				} else {
+					expectOk(t, watcher.Stop())
+				}
+
+				// A watcher still blocked on that entry would deliver it now.
+				var received int
+				for {
+					select {
+					case _, ok := <-updates:
+						if !ok {
+							if received != cap(updates) {
+								t.Fatalf("Expected %d updates before the channel closed, got %d", cap(updates), received)
+							}
+							return
+						}
+						received++
+					case <-time.After(2 * time.Second):
+						t.Fatal("Updates channel was not closed")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestObjectLinksShowDeleted(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		root, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ROOT"})
+		expectOk(t, err)
+		dir, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "DIR"})
+		expectOk(t, err)
+
+		info, err := root.PutString(ctx, "A", "AAA")
+		expectOk(t, err)
+		_, err = root.AddLink(ctx, "SAME", info)
+		expectOk(t, err)
+		info, err = dir.PutString(ctx, "A", "BBB")
+		expectOk(t, err)
+		_, err = root.AddLink(ctx, "CROSS", info)
+		expectOk(t, err)
+		expectOk(t, root.Delete(ctx, "A"))
+		expectOk(t, dir.Delete(ctx, "A"))
+
+		for _, name := range []string{"A", "SAME", "CROSS"} {
+			t.Run(name, func(t *testing.T) {
+				_, err := root.Get(ctx, name)
+				expectErr(t, err, jetstream.ErrObjectNotFound)
+
+				result, err := root.Get(ctx, name, jetstream.GetObjectShowDeleted())
+				expectOk(t, err)
+				defer result.Close()
+				info, err := result.Info()
+				expectOk(t, err)
+				if !info.Deleted {
+					t.Fatal("Expected the deleted target's metadata")
+				}
+				data, err := io.ReadAll(result)
+				expectOk(t, err)
+				if len(data) != 0 {
+					t.Fatalf("Expected an empty deleted object, got %q", data)
+				}
+			})
+		}
+	})
+}
+
 func TestObjectLinks(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx := newTesterCtx(t, 10*time.Second)
@@ -854,6 +1032,47 @@ func TestObjectLinks(t *testing.T) {
 
 		_, err = root.AddLink(ctx, "ToDeletedFresh", infoA)
 		expectErr(t, err, jetstream.ErrNoLinkToDeleted)
+	})
+}
+
+func TestObjectLinksOverDeletedObject(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		root, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "ROOT"})
+		expectOk(t, err)
+
+		_, err = root.PutString(ctx, "A", "AAA")
+		expectOk(t, err)
+		_, err = root.PutString(ctx, "B", "BBB")
+		expectOk(t, err)
+		infoC, err := root.PutString(ctx, "C", "CCC")
+		expectOk(t, err)
+		infoD, err := root.PutString(ctx, "D", "DDD")
+		expectOk(t, err)
+
+		// The stale info of a deleted object cannot make a link to itself.
+		expectOk(t, root.Delete(ctx, "D"))
+		_, err = root.AddLink(ctx, "D", infoD)
+		expectErr(t, err, jetstream.ErrNoLinkToDeleted)
+
+		// The name of a deleted object can be reused for a link.
+		expectOk(t, root.Delete(ctx, "A"))
+		_, err = root.AddLink(ctx, "A", infoC)
+		expectOk(t, err)
+		data, err := root.GetString(ctx, "A")
+		expectOk(t, err)
+		if data != "CCC" {
+			t.Fatalf("Expected %q, got %q", "CCC", data)
+		}
+
+		// Same for a bucket link.
+		expectOk(t, root.Delete(ctx, "B"))
+		info, err := root.AddBucketLink(ctx, "B", root)
+		expectOk(t, err)
+		if info.Opts == nil || info.Opts.Link == nil || info.Opts.Link.Bucket != "ROOT" {
+			t.Fatalf("Bucket link info not what was expected: %+v", info)
+		}
 	})
 }
 
@@ -1075,6 +1294,101 @@ func TestListObjectStores(t *testing.T) {
 	}
 }
 
+func TestListObjectStoresStopsWhenContextDone(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		for i := 0; i < 3; i++ {
+			_, err := js.CreateObjectStore(context.Background(), jetstream.ObjectStoreConfig{Bucket: fmt.Sprintf("OBJS_%d", i)})
+			expectOk(t, err)
+		}
+
+		t.Run("names", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			objNames := js.ObjectStoreNames(ctx)
+			// Read one name, then stop reading and cancel the context.
+			<-objNames.Name()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case name, ok := <-objNames.Name():
+				if ok {
+					t.Fatalf("Expected no more names after the context is done; got %q", name)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the names list to be closed")
+			}
+			if !errors.Is(objNames.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, objNames.Error())
+			}
+		})
+
+		t.Run("statuses", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			objStores := js.ObjectStores(ctx)
+			// Read one status, then stop reading and cancel the context.
+			<-objStores.Status()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case status, ok := <-objStores.Status():
+				if ok {
+					t.Fatalf("Expected no more statuses after the context is done; got %q", status.Bucket())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the status list to be closed")
+			}
+			if !errors.Is(objStores.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, objStores.Error())
+			}
+		})
+
+		t.Run("names without a deadline", func(t *testing.T) {
+			js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+			expectOk(t, err)
+			list := js.ObjectStoreNames(context.Background())
+			// Read one entry, then stop reading. The default timeout must end the lister.
+			<-list.Name()
+			time.Sleep(500 * time.Millisecond)
+
+			select {
+			case _, ok := <-list.Name():
+				if ok {
+					t.Fatal("Expected no more entries after the default timeout")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the list to be closed")
+			}
+			if !errors.Is(list.Error(), context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, list.Error())
+			}
+		})
+
+		t.Run("statuses without a deadline", func(t *testing.T) {
+			js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+			expectOk(t, err)
+			list := js.ObjectStores(context.Background())
+			// Read one entry, then stop reading. The default timeout must end the lister.
+			<-list.Status()
+			time.Sleep(500 * time.Millisecond)
+
+			select {
+			case _, ok := <-list.Status():
+				if ok {
+					t.Fatal("Expected no more entries after the default timeout")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the list to be closed")
+			}
+			if !errors.Is(list.Error(), context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, list.Error())
+			}
+		})
+	})
+}
+
 func TestGetObjectDigestValue(t *testing.T) {
 	tests := []struct {
 		inputFile string
@@ -1177,6 +1491,106 @@ func TestObjectStoreGetObjectContextTimeout(t *testing.T) {
 		_, err = r.Read(res)
 		expectErr(t, err, nats.ErrTimeout)
 		r.Close()
+	})
+}
+
+// cancelTrackingCtx counts child cancel contexts attached to it and how many
+// of them were released. Value must not expose a stdlib cancelCtx, otherwise
+// the stdlib bypasses AfterFunc.
+type cancelTrackingCtx struct {
+	done       chan struct{}
+	registered atomic.Int32
+	stopped    atomic.Int32
+}
+
+func newCancelTrackingCtx() *cancelTrackingCtx {
+	return &cancelTrackingCtx{done: make(chan struct{})}
+}
+
+func (c *cancelTrackingCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *cancelTrackingCtx) Done() <-chan struct{}       { return c.done }
+func (c *cancelTrackingCtx) Err() error                  { return nil }
+func (c *cancelTrackingCtx) Value(any) any               { return nil }
+
+func (c *cancelTrackingCtx) AfterFunc(func()) func() bool {
+	c.registered.Add(1)
+	return func() bool {
+		c.stopped.Add(1)
+		return true
+	}
+}
+
+func (c *cancelTrackingCtx) expectReleased(t *testing.T) {
+	t.Helper()
+	registered, stopped := c.registered.Load(), c.stopped.Load()
+	if registered != 1 || stopped != 1 {
+		t.Fatalf("Expected default timeout to be created and released once; registered: %d, released: %d", registered, stopped)
+	}
+}
+
+func TestObjectStoreGetReleasesDefaultTimeout(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		targetBucket, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "TARGET"})
+		expectOk(t, err)
+		linkBucket, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "LINKS"})
+		expectOk(t, err)
+
+		const targetContents = "target contents"
+		target, err := targetBucket.PutString(ctx, "target", targetContents)
+		expectOk(t, err)
+		_, err = targetBucket.AddLink(ctx, "same-bucket-link", target)
+		expectOk(t, err)
+		_, err = linkBucket.AddLink(ctx, "cross-bucket-link", target)
+		expectOk(t, err)
+
+		deletedTarget, err := targetBucket.PutString(ctx, "deleted-target", "deleted contents")
+		expectOk(t, err)
+		_, err = targetBucket.AddLink(ctx, "link-to-deleted", deletedTarget)
+		expectOk(t, err)
+		expectOk(t, targetBucket.Delete(ctx, "deleted-target"))
+
+		errTests := []struct {
+			name   string
+			obs    jetstream.ObjectStore
+			object string
+		}{
+			{name: "missing object", obs: targetBucket, object: "missing"},
+			{name: "link to deleted object", obs: targetBucket, object: "link-to-deleted"},
+		}
+		for _, test := range errTests {
+			t.Run(test.name, func(t *testing.T) {
+				trk := newCancelTrackingCtx()
+				_, err := test.obs.Get(trk, test.object)
+				expectErr(t, err, jetstream.ErrObjectNotFound)
+				trk.expectReleased(t)
+			})
+		}
+
+		okTests := []struct {
+			name   string
+			obs    jetstream.ObjectStore
+			object string
+		}{
+			{name: "plain object", obs: targetBucket, object: "target"},
+			{name: "same bucket link", obs: targetBucket, object: "same-bucket-link"},
+			{name: "cross bucket link", obs: linkBucket, object: "cross-bucket-link"},
+		}
+		for _, test := range okTests {
+			t.Run(test.name, func(t *testing.T) {
+				trk := newCancelTrackingCtx()
+				result, err := test.obs.Get(trk, test.object)
+				expectOk(t, err)
+				data, err := io.ReadAll(result)
+				expectOk(t, err)
+				if string(data) != targetContents {
+					t.Fatalf("Expected %q, got %q", targetContents, data)
+				}
+				expectOk(t, result.Close())
+				trk.expectReleased(t)
+			})
+		}
 	})
 }
 
@@ -1341,4 +1755,88 @@ func TestObjectPutPermissionViolation(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < 100*time.Millisecond || elapsed > 200*time.Millisecond {
 		t.Fatalf("Expected at least 100ms timeout, got: %v", elapsed)
 	}
+}
+
+// TestObjectCloseUnblocksRead is a regression test for
+// https://github.com/nats-io/nats.go/issues/2273: objResult.Read used to
+// hold o.Lock() across the blocking net.Conn.Read, so a concurrent
+// objResult.Close() deadlocked on the same mutex instead of canceling
+// the read. Purging the object's chunks leaves Get with nothing to
+// deliver, so Read blocks waiting for chunk data that never arrives;
+// Close must then return promptly and the blocked Read must fail.
+func TestObjectCloseUnblocksRead(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 30*time.Second)
+
+		obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "OBJS"})
+		expectOk(t, err)
+
+		_, err = obs.PutString(ctx, "A", "abc")
+		expectOk(t, err)
+
+		// Purge the object's chunks, so Get has nothing to deliver and
+		// Read blocks waiting for chunk data that will never arrive.
+		s, err := js.Stream(ctx, "OBJ_OBJS")
+		expectOk(t, err)
+		expectOk(t, s.Purge(ctx, jetstream.WithPurgeSubject("$O.OBJS.C.>")))
+
+		res, err := obs.Get(ctx, "A")
+		expectOk(t, err)
+		expectOk(t, res.Error())
+
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := res.Read(make([]byte, 64))
+			readDone <- err
+		}()
+		// Give Read a chance to block inside the underlying conn read.
+		time.Sleep(200 * time.Millisecond)
+
+		start := time.Now()
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- res.Close() }()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close() returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Close() blocked for %v while Read() was in progress", time.Since(start))
+		}
+		t.Logf("Close() returned after %v", time.Since(start))
+
+		select {
+		case err := <-readDone:
+			if err == nil {
+				t.Fatal("expected Read() to fail after Close(), got nil error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Read() did not return after Close()")
+		}
+	})
+}
+
+func TestObjectReadTimeoutReturnsErrTimeout(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 30*time.Second)
+
+		obs, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "OBJS_TIMEOUT"})
+		expectOk(t, err)
+
+		_, err = obs.PutString(ctx, "A", "abc")
+		expectOk(t, err)
+
+		s, err := js.Stream(ctx, "OBJ_OBJS_TIMEOUT")
+		expectOk(t, err)
+		expectOk(t, s.Purge(ctx, jetstream.WithPurgeSubject("$O.OBJS_TIMEOUT.C.>")))
+
+		for i := 0; i < 10; i++ {
+			dctx, dcancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			_, gerr := obs.GetBytes(dctx, "A")
+			dcancel()
+			if !errors.Is(gerr, nats.ErrTimeout) {
+				t.Fatalf("iteration %d: expected nats.ErrTimeout, got %v (%T)", i, gerr, gerr)
+			}
+		}
+	})
 }

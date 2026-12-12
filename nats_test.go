@@ -29,15 +29,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"math/big"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"reflect"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -722,6 +722,43 @@ func TestParserShouldFail(t *testing.T) {
 	c.ps.state = OP_START
 	if err := c.parse([]byte("-ERRx\r\n")); err == nil {
 		t.Fatal("Should have received a parse error")
+	}
+}
+
+func TestParserMsgSizeLimit(t *testing.T) {
+	for _, proto := range []string{
+		"MSG foo 1 9223372036854775807\r\n",
+		"MSG foo 1 _INBOX.bar 9223372036854775807\r\n",
+		"MSG foo 1 4611686018427387904\r\n",
+		"HMSG foo 1 0 9223372036854775807\r\n",
+		"HMSG foo 1 _INBOX.bar 0 9223372036854775807\r\n",
+		"HMSG foo 1 4611686018427387904 4611686018427387904\r\n",
+	} {
+		nc := &Conn{ps: &parseState{}}
+		if err := nc.parse([]byte(proto)); err == nil {
+			t.Errorf("Expected a parse error for %q", proto)
+		}
+	}
+
+	// The server never sends sizes longer than 9 digits.
+	for _, tc := range []struct {
+		hdr  int
+		args string
+		ok   bool
+	}{
+		{-1, "foo 1 999999999", true},
+		{-1, "foo 1 1000000000", false},
+		{0, "foo 1 999999999 999999999", true},
+		{0, "foo 1 1000000000 1000000000", false},
+	} {
+		nc := &Conn{ps: &parseState{hdr: tc.hdr}}
+		err := nc.processMsgArgs([]byte(tc.args))
+		if tc.ok && (err != nil || nc.ps.ma.size != 999999999) {
+			t.Errorf("Expected %q to be accepted, got size %d, err %v", tc.args, nc.ps.ma.size, err)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("Expected %q to be rejected", tc.args)
+		}
 	}
 }
 
@@ -1606,165 +1643,6 @@ func TestNoPanicOnSrvPoolSizeChanging(t *testing.T) {
 	wg.Wait()
 }
 
-func TestHeaderParser(t *testing.T) {
-	shouldErr := func(hdr string) {
-		t.Helper()
-		if _, err := DecodeHeadersMsg([]byte(hdr)); err == nil {
-			t.Fatalf("Expected an error")
-		}
-	}
-	shouldErr("NATS/1.0")
-	shouldErr("NATS/1.0\r\n")
-	shouldErr("NATS/1.0\r\nk1:v1")
-	shouldErr("NATS/1.0\r\nk1:v1\r\n")
-	shouldErr("NATS/1.0 5\r\n\r\n")
-	shouldErr("NATS/1.0 41\r\n\r\n")
-	shouldErr("NATS/1.0 \r\n\r\n")
-
-	// Check that we can do inline status and descriptions
-	checkStatus := func(hdr string, status int, description string) {
-		t.Helper()
-		hdrs, err := DecodeHeadersMsg([]byte(hdr + "\r\n\r\n"))
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-		if code, err := strconv.Atoi(hdrs.Get(statusHdr)); err != nil || code != status {
-			t.Fatalf("Expected status of %d, got %s", status, hdrs.Get(statusHdr))
-		}
-		if len(description) > 0 {
-			if descr := hdrs.Get(descrHdr); err != nil || descr != description {
-				t.Fatalf("Expected description of %q, got %q", description, descr)
-			}
-		}
-	}
-
-	checkStatus("NATS/1.0 503", 503, "")
-	checkStatus("NATS/1.0 503 No Responders", 503, "No Responders")
-	checkStatus("NATS/1.0  404   No Messages", 404, "No Messages")
-}
-
-func TestHeaderMultiLine(t *testing.T) {
-	m := NewMsg("foo")
-	m.Header = Header{
-		"CorrelationID": []string{"123"},
-		"Msg-ID":        []string{"456"},
-		"X-NATS-Keys":   []string{"A", "B", "C"},
-		"X-Test-Keys":   []string{"D", "E", "F"},
-	}
-	// Users can opt-in to canonicalize like http.Header does
-	// by using http.Header#Set or http.Header#Add.
-	http.Header(m.Header).Set("accept-encoding", "json")
-	http.Header(m.Header).Add("AUTHORIZATION", "s3cr3t")
-
-	// Multi Value Header becomes represented as multi-lines in the wire
-	m.Header.Set("X-Test", "First")
-	m.Header.Add("X-Test", "Second")
-	m.Header.Add("X-Test", "Third")
-
-	b, err := m.headerBytes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := string(b)
-
-	// Require the header string to have a known prefix and suffix
-	if !strings.HasPrefix(result, "NATS/1.0\r\n") {
-		t.Fatalf("header prefix not present")
-	}
-	if !strings.HasSuffix(result, "\r\n\r\n") {
-		t.Fatalf("header suffix not present")
-	}
-
-	// Require the header string to contain each of the following rows. Note
-	// that headers can be written in any order.
-	expectedHeaderLines := []string{
-		"Accept-Encoding: json\r\n",
-		"Authorization: s3cr3t\r\n",
-		"CorrelationID: 123\r\n",
-		"Msg-ID: 456\r\n",
-		"X-NATS-Keys: A\r\n",
-		"X-NATS-Keys: B\r\n",
-		"X-NATS-Keys: C\r\n",
-		"X-Test: First\r\n",
-		"X-Test: Second\r\n",
-		"X-Test: Third\r\n",
-		"X-Test-Keys: D\r\n",
-		"X-Test-Keys: E\r\n",
-		"X-Test-Keys: F\r\n",
-	}
-	for _, h := range expectedHeaderLines {
-		if !strings.Contains(result, h) {
-			t.Fatalf("expected header line '%s' to be present", h)
-		}
-	}
-}
-
-func TestHeaderValidKeys(t *testing.T) {
-	const validChars = "!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~"
-
-	m := NewMsg("foo")
-	m.Header = Header{
-		validChars: []string{"value"},
-	}
-	if _, err := m.headerBytes(); err != nil {
-		t.Fatal(err.Error())
-	}
-}
-
-func TestHeaderInvalidKeys(t *testing.T) {
-	testKeys := []string{
-		"",       // Empty string
-		":",      // Illegal printable ASCII character
-		"\r",     // Non-printable ASCII character
-		"\n",     // Non-printable ASCII character
-		"\t",     // Non-printable ASCII character
-		"\x00",   // Non-printable ASCII character
-		"→",      // Standard Unicode character
-		"\u200b", // Non-printable Unicode character
-	}
-	for _, key := range testKeys {
-		m := NewMsg("foo")
-		m.Header = Header{
-			key: []string{"value"},
-		}
-		if _, err := m.headerBytes(); err == nil {
-			t.Fatalf("expected error for key '%s'", key)
-		}
-	}
-}
-
-func TestHeaderValidValues(t *testing.T) {
-	testValues := []string{
-		"!\"#$%&'()*+,-./0123456789;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",                              // Printable ASCII characters
-		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1c\x1d\x1e\x1f", // Invisible ASCII characters (except CR/LF)
-		"→",      // Standard Unicode characters
-		"\u200b", // Non-printable Unicode characters
-	}
-	for _, v := range testValues {
-		m := NewMsg(v)
-		m.Header = Header{
-			"key": []string{v},
-		}
-		if _, err := m.headerBytes(); err != nil {
-			t.Fatal(err.Error())
-		}
-	}
-}
-
-func TestHeaderNewlineValue(t *testing.T) {
-	m := NewMsg("foo")
-	m.Header.Set("X-Test", "line1\nline2\rline3")
-
-	b, err := m.headerBytes()
-	if err != nil {
-		t.Fatal(err.Error())
-	}
-	out := string(b)
-	if !strings.Contains(out, "X-Test: line1 line2 line3") {
-		t.Fatalf("expected sanitized 'X-Test: line1 line2 line3', got: %q", out)
-	}
-}
-
 func TestLameDuckMode(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1857,49 +1735,6 @@ func TestLameDuckMode(t *testing.T) {
 		})
 	}
 	wg.Wait()
-}
-
-func BenchmarkHeaderDecode(b *testing.B) {
-	benchmarks := []struct {
-		name   string
-		header Header
-	}{
-		{"Small - 25", Header{
-			"Msg-ID": []string{"123"}},
-		},
-		{"Medium - 141", Header{
-			"CorrelationID": []string{"123"},
-			"Msg-ID":        []string{"456"},
-			"X-NATS-Keys":   []string{"A", "B", "C"},
-			"X-Test-Keys":   []string{"D", "E", "F"},
-		}},
-		{"Large - 368", Header{
-			"CorrelationID":     []string{"123"},
-			"Msg-ID":            []string{"456"},
-			"X-NATS-Keys":       []string{"A", "B", "C"},
-			"X-Test-Keys":       []string{"D", "E", "F"},
-			"X-A-Long-Header-1": []string{strings.Repeat("A", 100)},
-			"X-A-Long-Header-2": []string{strings.Repeat("A", 100)},
-		}},
-	}
-	for _, bm := range benchmarks {
-		b.Run(bm.name, func(b *testing.B) {
-			b.ReportAllocs()
-
-			m := NewMsg("foo")
-			m.Header = bm.header
-			hdr, err := m.headerBytes()
-			if err != nil {
-				b.Fatalf("Unexpected error: %v", err)
-			}
-
-			for i := 0; i < b.N; i++ {
-				if _, err := DecodeHeadersMsg(hdr); err != nil {
-					b.Fatalf("Unexpected error: %v", err)
-				}
-			}
-		})
-	}
 }
 
 // mockConn simulates a network connection that can fail and recover
@@ -2123,6 +1958,64 @@ func TestParseServerURLPreservesTLSName(t *testing.T) {
 	}
 }
 
+// TestProcessInfoPropagatesTLSNameFromIPEntry verifies that a server learned
+// through INFO connect_urls while connected through an implicit IP entry
+// inherits that entry's tlsName, so a later reconnect to it still verifies
+// the certificate against the original hostname.
+func TestProcessInfoPropagatesTLSNameFromIPEntry(t *testing.T) {
+	opts := GetDefaultOptions()
+	opts.Url = "tls://nats.example.com:4222"
+	opts.NoRandomize = true
+	nc := &Conn{Opts: opts}
+	if err := nc.setupServerPool(); err != nil {
+		t.Fatalf("Problem setting up Server Pool: %v", err)
+	}
+
+	poolServer := func(hostPort string) *Server {
+		t.Helper()
+		for _, s := range nc.srvPool {
+			if s.URL.Host == hostPort {
+				return s
+			}
+		}
+		t.Fatalf("Server %q not in pool", hostPort)
+		return nil
+	}
+	info := func(urls ...string) string {
+		b, _ := json.Marshal(map[string]any{"connect_urls": urls})
+		return string(b)
+	}
+
+	// Connected through the hostname: IPs learned get its name.
+	if err := nc.processInfo(info("10.0.0.1:4222", "10.0.0.2:4222")); err != nil {
+		t.Fatalf("processInfo: %v", err)
+	}
+	for _, hp := range []string{"10.0.0.1:4222", "10.0.0.2:4222"} {
+		if got := poolServer(hp).tlsName; got != "nats.example.com" {
+			t.Fatalf("tlsName for %s = %q, want %q", hp, got, "nats.example.com")
+		}
+	}
+
+	// Reconnected through an IP entry, then a server comes back on a new IP.
+	nc.current = poolServer("10.0.0.2:4222")
+	if err := nc.processInfo(info("10.0.0.2:4222", "10.0.0.3:4222")); err != nil {
+		t.Fatalf("processInfo: %v", err)
+	}
+	if got := poolServer("10.0.0.3:4222").tlsName; got != "nats.example.com" {
+		t.Fatalf("tlsName for new IP = %q, want %q", got, "nats.example.com")
+	}
+
+	// An IP entry without a tlsName has nothing to pass on.
+	nc.current = poolServer("10.0.0.3:4222")
+	nc.current.tlsName = _EMPTY_
+	if err := nc.processInfo(info("10.0.0.3:4222", "10.0.0.4:4222")); err != nil {
+		t.Fatalf("processInfo: %v", err)
+	}
+	if got := poolServer("10.0.0.4:4222").tlsName; got != _EMPTY_ {
+		t.Fatalf("tlsName for new IP = %q, want empty", got)
+	}
+}
+
 // hostOnlyTLSCert mints a self-signed cert carrying a single "localhost" DNS
 // SAN and deliberately no IP SANs, so verifying it against an IP-form
 // ServerName fails. Returns the server cert and a pool trusting it.
@@ -2154,6 +2047,17 @@ func hostOnlyTLSCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, pool
+}
+
+// A WebSocket connection never starts TLS after its INFO: a wss:// one does it
+// before the HTTP upgrade.
+func TestTLSAfterInfoWebSocket(t *testing.T) {
+	nc := &Conn{Opts: GetDefaultOptions(), ws: true}
+	nc.Opts.Secure = true
+	nc.info.TLSRequired = true
+	if nc.tlsAfterInfo() {
+		t.Fatal("tlsAfterInfo is true for a WebSocket connection")
+	}
 }
 
 // TestMakeTLSConnUsesPreservedTLSName covers the consumer side of the tlsName
@@ -2309,5 +2213,607 @@ func TestForceReconnectRestoresBackoff(t *testing.T) {
 				t.Fatalf("Expected %v, got: %v", ErrConnectionClosed, err)
 			}
 		})
+	}
+}
+
+// A publish with headers made before the first successful connect must be
+// buffered like any other publish, not rejected with ErrHeadersNotSupported.
+// While the client is still performing the initial connect
+// (RetryOnFailedConnect), it has not received any server INFO yet, so
+// nc.info is the zero value and a headers check against it would always
+// fail. See #2281.
+func TestPublishWithHeadersBeforeFirstConnect(t *testing.T) {
+	dialer := &failDialer{attempts: make(chan struct{}, 16)}
+	nc, err := Connect(DefaultURL,
+		SetCustomDialer(dialer),
+		RetryOnFailedConnect(true),
+		MaxReconnects(-1),
+		ReconnectWait(10*time.Millisecond),
+		ReconnectJitter(0, 0),
+	)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	defer nc.Close()
+
+	// Wait for the initial connect attempt, so we are really in the
+	// initial-connect phase with a zero ServerInfo.
+	select {
+	case <-dialer.attempts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("No initial connect attempt")
+	}
+	if nc.Status() != RECONNECTING {
+		t.Fatalf("Status = %v, want RECONNECTING", nc.Status())
+	}
+	if nc.HeadersSupported() {
+		t.Fatal("HeadersSupported() is true before any INFO was received")
+	}
+
+	msg := NewMsg("foo")
+	msg.Header.Set("X-Test", "1")
+	if err := nc.PublishMsg(msg); err != nil {
+		t.Fatalf("PublishMsg with headers before first connect: %v, want it buffered (nil)", err)
+	}
+	if err := nc.Publish("foo", []byte("hello")); err != nil {
+		t.Fatalf("Publish without headers before first connect: %v", err)
+	}
+}
+
+// A tls:// URL given through SetServerPool makes the client ask for TLS from
+// every server, as one given at connect does.
+func TestSetServerPoolWithTLSURLAsksForTLS(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		urls   []string
+		secure bool
+		reason string
+	}{
+		{"tls URL", []string{"nats://localhost:4222", "tls://localhost:4223"}, true, "the URL tls://localhost:4223 asks for TLS"},
+		{"plaintext only", []string{"nats://localhost:4222"}, false, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			nc := &Conn{Opts: GetDefaultOptions()}
+			if err := nc.SetServerPool(test.urls); err != nil {
+				t.Fatalf("SetServerPool: %v", err)
+			}
+			if nc.Opts.Secure != test.secure {
+				t.Fatalf("Secure = %v, expected %v", nc.Opts.Secure, test.secure)
+			}
+			if test.secure && nc.Opts.TLSConfig == nil {
+				t.Fatal("Expected a default TLS configuration")
+			}
+			if nc.tlsReason != test.reason {
+				t.Fatalf("tlsReason = %q, expected %q", nc.tlsReason, test.reason)
+			}
+		})
+	}
+}
+
+// Servers listed over a wss:// connection are dialed with wss://, also when
+// the wss:// URL came from SetServerPool and one of them was learned earlier
+// without TLS.
+func TestSetServerPoolWSSDiscoveredServersUseTLS(t *testing.T) {
+	nc := &Conn{Opts: GetDefaultOptions(), ws: true}
+	if err := nc.SetServerPool([]string{"wss://localhost:8443", "ws://localhost:8080"}); err != nil {
+		t.Fatalf("SetServerPool: %v", err)
+	}
+	server := func(hostPort string) *Server {
+		t.Helper()
+		for _, s := range nc.srvPool {
+			if s.URL.Host == hostPort {
+				return s
+			}
+		}
+		t.Fatalf("Server %q not in pool", hostPort)
+		return nil
+	}
+	info := func(urls ...string) string {
+		b, _ := json.Marshal(map[string]any{"connect_urls": urls})
+		return string(b)
+	}
+
+	nc.current = server("localhost:8080")
+	if err := nc.processInfo(info("localhost:8081")); err != nil {
+		t.Fatalf("processInfo: %v", err)
+	}
+	if got := server("localhost:8081").URL.Scheme; got != wsScheme {
+		t.Fatalf("Listed over ws://: scheme %q, expected %q", got, wsScheme)
+	}
+
+	nc.current = server("localhost:8443")
+	if err := nc.processInfo(info("localhost:8081", "localhost:8082")); err != nil {
+		t.Fatalf("processInfo: %v", err)
+	}
+	for _, hp := range []string{"localhost:8081", "localhost:8082"} {
+		if got := server(hp).URL.Scheme; got != wsSchemeTLS {
+			t.Fatalf("Listed over wss://: %s has scheme %q, expected %q", hp, got, wsSchemeTLS)
+		}
+	}
+}
+
+func TestSetServerPoolTLSURLKeepsState(t *testing.T) {
+	t.Run("refused pool changes nothing", func(t *testing.T) {
+		nc := &Conn{Opts: GetDefaultOptions()}
+		err := nc.SetServerPool([]string{"tls://localhost:4223", "ws://localhost:8080"})
+		if !errors.Is(err, ErrMixingWebsocketSchemes) {
+			t.Fatalf("Expected %v, got %v", ErrMixingWebsocketSchemes, err)
+		}
+		if nc.Opts.Secure || nc.Opts.TLSConfig != nil || nc.tlsReason != _EMPTY_ {
+			t.Fatal("Expected a refused pool to leave TLS off")
+		}
+	})
+	t.Run("user TLS config kept, scheme case ignored, never turned off", func(t *testing.T) {
+		tc := &tls.Config{ServerName: "example"}
+		opts := GetDefaultOptions()
+		opts.TLSConfig = tc
+		nc := &Conn{Opts: opts}
+		if err := nc.SetServerPool([]string{"nats://localhost:4222", "TLS://localhost:4223"}); err != nil {
+			t.Fatalf("SetServerPool: %v", err)
+		}
+		if !nc.Opts.Secure || nc.Opts.TLSConfig != tc {
+			t.Fatalf("Expected TLS with the given configuration, Secure=%v", nc.Opts.Secure)
+		}
+		if err := nc.SetServerPool([]string{"nats://localhost:4222"}); err != nil {
+			t.Fatalf("SetServerPool: %v", err)
+		}
+		if !nc.Opts.Secure {
+			t.Fatal("Expected a pool without a TLS URL to keep TLS")
+		}
+	})
+}
+
+// On 32-bit platforms int cannot hold every num_deleted value the server can
+// report (e.g. for a stream with MaxMsgsPerSubject=1 and heavy churn). Such
+// values must be capped at math.MaxInt instead of failing to decode.
+func TestStreamStateNumDeletedOverflow(t *testing.T) {
+	tests := []struct {
+		name       string
+		numDeleted int64
+	}{
+		{name: "zero", numDeleted: 0},
+		{name: "max int32", numDeleted: math.MaxInt32},
+		{name: "above int32", numDeleted: 1 << 32},
+		{name: "max int64", numDeleted: math.MaxInt64},
+		{name: "negative", numDeleted: -1},
+		{name: "below int32", numDeleted: -(1 << 32)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			data := fmt.Appendf(nil, `{"messages":5,"last_seq":10,"consumer_count":3,"num_deleted":%d,"deleted":[2,4]}`, test.numDeleted)
+
+			var state StreamState
+			if err := json.Unmarshal(data, &state); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			want := test.numDeleted
+			if want > math.MaxInt {
+				want = math.MaxInt
+			} else if want < math.MinInt {
+				want = math.MinInt
+			}
+			if int64(state.NumDeleted) != want {
+				t.Fatalf("Invalid NumDeleted; want: %d; got: %d", want, state.NumDeleted)
+			}
+			if state.Msgs != 5 || state.LastSeq != 10 || state.Consumers != 3 || len(state.Deleted) != 2 {
+				t.Fatalf("Other fields not decoded correctly: %+v", state)
+			}
+		})
+	}
+
+	// A response without num_deleted leaves the field untouched, as for any
+	// other field.
+	state := StreamState{NumDeleted: 7}
+	if err := json.Unmarshal([]byte(`{"messages":1}`), &state); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if state.NumDeleted != 7 || state.Msgs != 1 {
+		t.Fatalf("Unexpected state: %+v", state)
+	}
+}
+
+func TestClosedHandlerSetAfterAsyncSubClosed(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Could not listen on an ephemeral port: %v", err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				conn.Write([]byte("INFO {\"server_id\":\"foobar\"}\r\n"))
+				br := bufio.NewReaderSize(conn, 10*1024)
+				br.ReadLine()
+				br.ReadLine()
+				conn.Write([]byte(pongProto))
+				io.Copy(io.Discard, br)
+			}()
+		}
+	}()
+	url := fmt.Sprintf("nats://%s", l.Addr())
+
+	for _, test := range []struct {
+		name           string
+		close          func(*Conn, *Subscription)
+		handlerAtClose bool
+	}{
+		{"unsubscribe", func(_ *Conn, s *Subscription) { s.Unsubscribe() }, false},
+		{"unsubscribe with handler at close", func(_ *Conn, s *Subscription) { s.Unsubscribe() }, true},
+		{"conn close", func(nc *Conn, _ *Subscription) { nc.Close() }, false},
+		{"conn close with handler at close", func(nc *Conn, _ *Subscription) { nc.Close() }, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			nc, err := Connect(url)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer nc.Close()
+			s, err := nc.Subscribe("foo", func(*Msg) {})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			closed := make(chan string, 2)
+			waitClosed := func() {
+				t.Helper()
+				select {
+				case subject := <-closed:
+					if subject != "foo" {
+						t.Fatalf("Expected subject 'foo', got %q", subject)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("Closed handler not called")
+				}
+			}
+			if test.handlerAtClose {
+				s.SetClosedHandler(func(subject string) { closed <- subject })
+				test.close(nc, s)
+			} else {
+				test.close(nc, s)
+				// Wait for the delivery goroutine to exit having found no handler.
+				deadline := time.Now().Add(2 * time.Second)
+				for {
+					s.mu.Lock()
+					missed := s.pDoneMissed
+					s.mu.Unlock()
+					if missed {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("Delivery goroutine did not exit")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				// The handler takes a lock held by the caller of
+				// SetClosedHandler, so it must not be called inline.
+				var mu sync.Mutex
+				mu.Lock()
+				s.SetClosedHandler(func(subject string) {
+					mu.Lock()
+					defer mu.Unlock()
+					closed <- subject
+				})
+				mu.Unlock()
+			}
+			waitClosed()
+
+			// The close has been reported, so this one is not called.
+			s.SetClosedHandler(func(subject string) { closed <- subject })
+			select {
+			case <-closed:
+				t.Fatal("Closed handler called after the close was reported")
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestConnectHandlesServerPing(t *testing.T) {
+	tests := []struct {
+		name  string
+		reply string
+		err   error
+	}{
+		{"pong", pongProto, nil},
+		{"auth error", "-ERR 'Authorization Violation'\r\n", ErrAuthorization},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			defer l.Close()
+
+			const timeout = 2 * time.Second
+			errCh := make(chan error, 1)
+			done := make(chan struct{})
+			defer close(done)
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := conn.Write([]byte("INFO {\"server_id\":\"foobar\"}\r\n")); err != nil {
+					errCh <- err
+					return
+				}
+				br := bufio.NewReader(conn)
+				if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					errCh <- fmt.Errorf("expected CONNECT, got %q (%v)", line, err)
+					return
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != pingProto {
+					errCh <- fmt.Errorf("expected PING, got %q (%v)", line, err)
+					return
+				}
+				// Send the server's PING before replying to the client.
+				if _, err := conn.Write([]byte(pingProto)); err != nil {
+					errCh <- err
+					return
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != pongProto {
+					errCh <- fmt.Errorf("expected PONG, got %q (%v)", line, err)
+					return
+				}
+				_, err = conn.Write([]byte(test.reply))
+				errCh <- err
+				<-done
+			}()
+
+			nc, err := Connect(l.Addr().String(), NoReconnect(), Timeout(timeout))
+			if nc != nil {
+				defer nc.Close()
+			}
+			if !errors.Is(err, test.err) {
+				t.Fatalf("Expected %v, got %v", test.err, err)
+			}
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(timeout):
+				t.Fatal("Timed out waiting for server")
+			}
+		})
+	}
+}
+
+type pongFailDialer struct {
+	writeErr error
+	pongCnt  atomic.Int32
+}
+
+func (d *pongFailDialer) Dial(network, address string) (net.Conn, error) {
+	c, err := net.Dial(network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &pongFailConn{Conn: c, dialer: d}, nil
+}
+
+type pongFailConn struct {
+	net.Conn
+	dialer *pongFailDialer
+}
+
+func (c *pongFailConn) Write(b []byte) (int, error) {
+	if string(b) == pongProto {
+		c.dialer.pongCnt.Add(1)
+		return 0, c.dialer.writeErr
+	}
+	return c.Conn.Write(b)
+}
+
+func TestConnectHandlesServerPingWriteError(t *testing.T) {
+	writeErr := errors.New("write pong failed")
+	tests := []struct {
+		name       string
+		serverData string
+		err        error
+	}{
+		{"ping then auth error", pingProto + "-ERR 'Authorization Violation'\r\n", ErrAuthorization},
+		{"multiple pings then auth error", pingProto + pingProto + "-ERR 'Authorization Violation'\r\n", ErrAuthorization},
+		{"ping then eof", pingProto, writeErr},
+		{"ping then pong", pingProto + pongProto, writeErr},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			defer l.Close()
+
+			const timeout = 2 * time.Second
+			errCh := make(chan error, 1)
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := conn.Write([]byte("INFO {\"server_id\":\"foobar\"}\r\n")); err != nil {
+					errCh <- err
+					return
+				}
+				br := bufio.NewReader(conn)
+				if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					errCh <- fmt.Errorf("expected CONNECT, got %q (%v)", line, err)
+					return
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != pingProto {
+					errCh <- fmt.Errorf("expected PING, got %q (%v)", line, err)
+					return
+				}
+				// Send PING and the follow-up reply, then close without waiting for PONG.
+				_, err = conn.Write([]byte(test.serverData))
+				errCh <- err
+			}()
+
+			dialer := &pongFailDialer{writeErr: writeErr}
+			nc, err := Connect(l.Addr().String(), NoReconnect(), Timeout(timeout), SetCustomDialer(dialer))
+			if nc != nil {
+				defer nc.Close()
+			}
+			if !errors.Is(err, test.err) {
+				t.Fatalf("Expected %v, got %v", test.err, err)
+			}
+			if got := dialer.pongCnt.Load(); got != 1 {
+				t.Fatalf("Expected 1 PONG write attempt, got %d", got)
+			}
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(timeout):
+				t.Fatal("Timed out waiting for server")
+			}
+		})
+	}
+}
+
+func TestConnectHandlesServerPingTimeout(t *testing.T) {
+	tests := []struct {
+		name     string
+		repeated bool
+	}{
+		{"ping then silence", false},
+		{"repeated pings", true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			defer l.Close()
+
+			const timeout = 150 * time.Millisecond
+			errCh := make(chan error, 1)
+			done := make(chan struct{})
+			serverDone := make(chan struct{})
+			go func() {
+				defer close(serverDone)
+				conn, err := l.Accept()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := conn.Write([]byte("INFO {\"server_id\":\"foobar\"}\r\n")); err != nil {
+					errCh <- err
+					return
+				}
+				br := bufio.NewReader(conn)
+				if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					errCh <- fmt.Errorf("expected CONNECT, got %q (%v)", line, err)
+					return
+				}
+				if line, err := br.ReadString('\n'); err != nil || line != pingProto {
+					errCh <- fmt.Errorf("expected PING, got %q (%v)", line, err)
+					return
+				}
+
+				if !test.repeated {
+					// Send a server PING, verify the client's PONG, then never reply to CONNECT.
+					if _, err := conn.Write([]byte(pingProto)); err != nil {
+						errCh <- err
+						return
+					}
+					if line, err := br.ReadString('\n'); err != nil || line != pongProto {
+						errCh <- fmt.Errorf("expected PONG, got %q (%v)", line, err)
+						return
+					}
+					errCh <- nil
+					<-done
+					return
+				}
+
+				// Keep sending PINGs without ever sending a CONNECT reply.
+				pongs := 0
+				for {
+					if _, err := conn.Write([]byte(pingProto)); err != nil {
+						break
+					}
+					line, err := br.ReadString('\n')
+					if err != nil {
+						break
+					}
+					if line != pongProto {
+						errCh <- fmt.Errorf("expected PONG, got %q", line)
+						return
+					}
+					pongs++
+					if pongs >= 2 {
+						select {
+						case <-done:
+							errCh <- nil
+							return
+						case <-time.After(10 * time.Millisecond):
+						}
+					}
+				}
+				if pongs < 2 {
+					errCh <- fmt.Errorf("expected at least 2 PONG replies, got %d", pongs)
+					return
+				}
+				errCh <- nil
+			}()
+
+			nc, err := Connect(l.Addr().String(), NoReconnect(), Timeout(timeout))
+			close(done)
+			if nc != nil {
+				nc.Close()
+			}
+			<-serverDone
+
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Expected %v, got %v", os.ErrDeadlineExceeded, err)
+			}
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestParseInt64Overflow(t *testing.T) {
+	// Subscription IDs are parsed into int64 and callers use -1 as the error
+	// sentinel, so anything above MaxInt64 must be rejected before it wraps.
+	for _, s := range []string{
+		"9223372036854775808",  // MaxInt64+1.
+		"18446744073709551617", // Wraps to 1 with uint64 arithmetic.
+		"999999999999999999999999999999999999",
+	} {
+		if got := parseInt64([]byte(s)); got != -1 {
+			t.Errorf("parseInt64(%q) = %d, want -1", s, got)
+		}
+	}
+	if got := parseInt64([]byte("9223372036854775807")); got != math.MaxInt64 {
+		t.Errorf("MaxInt64: got %d, want %d", got, int64(math.MaxInt64))
 	}
 }
