@@ -2293,6 +2293,80 @@ func TestPullConsumerMessages(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("rejected pull is not retried while messages are buffered", func(t *testing.T) {
+		for _, test := range []struct {
+			name   string
+			limits jetstream.ConsumerConfig
+			opt    jetstream.PullMessagesOpt
+		}{
+			{name: "max messages", opt: jetstream.PullMaxMessages(10)},
+			{name: "max bytes", limits: jetstream.ConsumerConfig{MaxRequestBatch: 10}, opt: jetstream.PullMaxBytes(1 << 20)},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+					ctx := newTesterCtx(t, 20*time.Second)
+					s, c := limitedConsumer(t, ctx, js, test.limits, 6)
+					var dropped atomic.Int32
+					nc.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+						if errors.Is(err, nats.ErrSlowConsumer) {
+							dropped.Add(1)
+						}
+					})
+					publish := func(n int) {
+						t.Helper()
+						for range n {
+							if _, err := js.Publish(ctx, "FOO.1", []byte("msg")); err != nil {
+								t.Fatalf("Unexpected error during publish: %s", err)
+							}
+						}
+					}
+					setMaxRequestBatch := func(n int) {
+						t.Helper()
+						if _, err := s.UpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "cons", AckPolicy: jetstream.AckExplicitPolicy, MaxRequestBatch: n}); err != nil {
+							t.Fatalf("Unexpected error: %v", err)
+						}
+					}
+
+					it, err := c.Messages(test.opt, jetstream.PullHeartbeat(500*time.Millisecond), jetstream.PullExpiry(10*time.Second))
+					if err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+					defer it.Stop()
+					next := func() {
+						t.Helper()
+						msg, err := it.Next(jetstream.NextMaxWait(5 * time.Second))
+						if err != nil {
+							t.Fatalf("Unexpected error: %v", err)
+						}
+						msg.Ack()
+					}
+
+					for range 6 {
+						next()
+					}
+					// the refill for the 6 messages read is rejected
+					setMaxRequestBatch(5)
+					if _, err := it.Next(jetstream.NextMaxWait(5 * time.Second)); !errors.Is(err, jetstream.ErrMaxRequestExceeded) {
+						t.Fatalf("Expected error: %v; got: %v", jetstream.ErrMaxRequestExceeded, err)
+					}
+					// the first pull delivers the rest while nothing is read
+					publish(4)
+					time.Sleep(1500 * time.Millisecond)
+					setMaxRequestBatch(10)
+					publish(20)
+
+					for range 24 {
+						time.Sleep(20 * time.Millisecond)
+						next()
+					}
+					if n := dropped.Load(); n != 0 {
+						t.Fatalf("Messages were dropped by a slow consumer %d times", n)
+					}
+				})
+			})
+		}
+	})
 }
 
 // pullRequests records the pull requests sent for any consumer of the stream.
@@ -3524,6 +3598,57 @@ func TestPullConsumerConsume(t *testing.T) {
 			if m := len(sent()); m != n {
 				t.Fatalf("Client kept pulling: %d requests, then %d", n, m)
 			}
+		})
+	})
+
+	t.Run("rejected pull is not retried while messages are buffered", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 20*time.Second)
+			s, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{}, 6)
+			sent := pullRequests(t, nc, "foo")
+
+			release := make(chan struct{})
+			var received atomic.Int32
+			cc, err := c.Consume(func(msg jetstream.Msg) {
+				// the handler is busy with the 7th message, the rest wait
+				if received.Add(1) == 7 {
+					<-release
+				}
+				msg.Ack()
+			}, jetstream.PullMaxMessages(10), jetstream.PullThresholdMessages(5), jetstream.PullHeartbeat(500*time.Millisecond), jetstream.PullExpiry(10*time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer cc.Stop()
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			waitReceived := func(n int32) {
+				t.Helper()
+				checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+					if got := received.Load(); got < n {
+						return fmt.Errorf("received %d messages", got)
+					}
+					return nil
+				})
+			}
+
+			waitReceived(6)
+			if _, err := s.UpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "cons", AckPolicy: jetstream.AckExplicitPolicy, MaxRequestBatch: 5}); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			for range 4 {
+				if _, err := js.Publish(ctx, "FOO.1", []byte("msg")); err != nil {
+					t.Fatalf("Unexpected error during publish: %s", err)
+				}
+			}
+			waitReceived(7)
+			before := len(sent())
+			time.Sleep(1500 * time.Millisecond)
+			if n := len(sent()); n != before {
+				t.Fatalf("Pull sent while messages were buffered: %+v", sent())
+			}
+			unblock()
+			waitReceived(10)
 		})
 	})
 }

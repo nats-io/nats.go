@@ -736,8 +736,9 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 
 	for {
 		// A rejected pull is retried at retryAt, which also holds for a
-		// NextMaxWait shorter than the heartbeat.
-		if !s.retryAt.IsZero() && !time.Now().Before(s.retryAt) {
+		// NextMaxWait shorter than the heartbeat. Buffered messages are read
+		// first: a new pull would not leave room for them.
+		if !s.retryAt.IsZero() && len(s.msgs) == 0 && !time.Now().Before(s.retryAt) {
 			s.pending = pendingMsgs{}
 			if hbMonitor != nil {
 				hbMonitor.Reset(2 * s.consumeOpts.Heartbeat)
