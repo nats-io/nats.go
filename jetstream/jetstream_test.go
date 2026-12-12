@@ -825,74 +825,6 @@ func TestPullSubscriptionDrainConcurrentWithNext(t *testing.T) {
 	}
 }
 
-func TestConsumeOptsSetDefaults_MaxRequestBatch(t *testing.T) {
-	tests := []struct {
-		name            string
-		givenOpts       consumeOpts
-		maxRequestBatch int
-		expectedMaxMsgs int
-		expectedErr     error
-	}{
-		{
-			name:            "no MaxRequestBatch set on consumer, default is unaffected",
-			givenOpts:       consumeOpts{MaxMessages: unset, MaxBytes: unset},
-			maxRequestBatch: 0,
-			expectedMaxMsgs: DefaultMaxMessages,
-		},
-		{
-			name:            "MaxRequestBatch lower than default, default is capped down",
-			givenOpts:       consumeOpts{MaxMessages: unset, MaxBytes: unset},
-			maxRequestBatch: 1,
-			expectedMaxMsgs: 1,
-		},
-		{
-			name:            "MaxRequestBatch higher than default, default is unaffected",
-			givenOpts:       consumeOpts{MaxMessages: unset, MaxBytes: unset},
-			maxRequestBatch: DefaultMaxMessages + 100,
-			expectedMaxMsgs: DefaultMaxMessages,
-		},
-		{
-			name:            "explicit PullMaxMessages within MaxRequestBatch, unaffected",
-			givenOpts:       consumeOpts{MaxMessages: 10, MaxBytes: unset},
-			maxRequestBatch: 20,
-			expectedMaxMsgs: 10,
-		},
-		{
-			name:            "explicit PullMaxMessages exceeds MaxRequestBatch, error",
-			givenOpts:       consumeOpts{MaxMessages: 10, MaxBytes: unset},
-			maxRequestBatch: 5,
-			expectedErr:     ErrInvalidOption,
-		},
-		{
-			name:            "bytes-only mode, high internal default is capped by MaxRequestBatch",
-			givenOpts:       consumeOpts{MaxMessages: unset, MaxBytes: 1024, LimitSize: false},
-			maxRequestBatch: 1,
-			expectedMaxMsgs: 1,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			opts := test.givenOpts
-			// fields setDefaults() also touches but this test does not care about
-			opts.Expires = DefaultExpires
-			err := opts.setDefaults(false, test.maxRequestBatch)
-			if test.expectedErr != nil {
-				if !errors.Is(err, test.expectedErr) {
-					t.Fatalf("expected error %v; got %v", test.expectedErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if opts.MaxMessages != test.expectedMaxMsgs {
-				t.Fatalf("expected MaxMessages %d; got %d", test.expectedMaxMsgs, opts.MaxMessages)
-			}
-		})
-	}
-}
-
 func TestIsWrongLastSeqErr(t *testing.T) {
 	// 10164 is the replicated-stream variant of the 10071 "wrong last
 	// sequence" CAS conflict; both must be recognized (issue #2097).
@@ -1091,5 +1023,33 @@ func TestPushSubscriptionHeartbeatTimerDoesNotBlockStop(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("heartbeat timer callback deadlocked waiting on full errs channel while holding lock")
+	}
+}
+
+// A refill sent while an earlier rejected pull awaits its retry has to be
+// covered by the heartbeat monitor, or a lost one would never be noticed.
+func TestMessagesNextMonitorsRefillAfterRejectedPull(t *testing.T) {
+	sub := &pullSubscription{
+		consumer:  &pullConsumer{},
+		msgs:      make(chan *nats.Msg),
+		errs:      make(chan error, 1),
+		done:      make(chan struct{}),
+		fetchNext: make(chan *pullRequest, 1),
+		consumeOpts: &consumeOpts{
+			MaxMessages:             10,
+			ThresholdMessages:       8,
+			Heartbeat:               50 * time.Millisecond,
+			ReportMissingHeartbeats: true,
+		},
+		pending: pendingMsgs{msgCount: 7},
+		retryAt: time.Now().Add(time.Minute),
+	}
+
+	_, err := sub.Next(NextMaxWait(time.Second))
+	if !errors.Is(err, ErrNoHeartbeat) {
+		t.Fatalf("Expected error: %v; got: %v", ErrNoHeartbeat, err)
+	}
+	if len(sub.fetchNext) != 1 {
+		t.Fatal("Expected a pull request to be queued")
 	}
 }

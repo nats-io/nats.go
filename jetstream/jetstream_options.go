@@ -135,7 +135,8 @@ func WithGetMsgSubject(subject string) GetMsgOpt {
 }
 
 // PullMaxMessages limits the number of messages to be buffered in the client.
-// If not provided, a default of 500 messages will be used.
+// If not provided, a default of 500 messages will be used, capped at the
+// consumer's MaxRequestBatch. A value set with this option is not capped.
 // This option is exclusive with PullMaxBytes.
 //
 // PullMaxMessages implements both PullConsumeOpt and PullMessagesOpt, allowing
@@ -219,7 +220,8 @@ func (m pullMaxMessagesWithBytesLimit) configureMessages(opts *consumeOpts) erro
 
 // PullExpiry sets timeout on a single pull request, waiting until at least one
 // message is available.
-// If not provided, a default of 30 seconds will be used.
+// If not provided, a default of 30 seconds will be used, capped at the
+// consumer's MaxRequestExpires. A value set with this option is not capped.
 //
 // PullExpiry implements both PullConsumeOpt and PullMessagesOpt, allowing
 // it to configure Consumer.Consume and Consumer.Messages.
@@ -400,6 +402,8 @@ func (g PullPriorityGroup) configureMessages(opts *consumeOpts) error {
 // than the idle heartbeat setting, the subscription will be removed
 // and error will be passed to the message handler.
 // If not provided, a default PullExpiry / 2 will be used (capped at 30 seconds)
+// If the default PullExpiry is capped by the consumer's MaxRequestExpires, a
+// higher value is lowered to half of it.
 //
 // PullHeartbeat implements both PullConsumeOpt and PullMessagesOpt, allowing
 // it to configure Consumer.Consume and Consumer.Messages.
@@ -584,7 +588,8 @@ func FetchMaxBytes(maxBytes int) FetchOpt {
 
 // FetchMaxWait sets custom timeout for fetching predefined batch of messages.
 //
-// If not provided, a default of 30 seconds will be used.
+// If not provided, a default of 30 seconds will be used. [Consumer.FetchBytes]
+// caps that default at the consumer's MaxRequestExpires.
 func FetchMaxWait(timeout time.Duration) FetchOpt {
 	return func(req *pullRequest) error {
 		if timeout <= 0 {
