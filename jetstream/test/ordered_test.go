@@ -2687,3 +2687,134 @@ func TestOrderedConsumerHeartbeat(t *testing.T) {
 		})
 	})
 }
+
+func TestOrderedConsumerFailedStartDoesNotBrickConsumer(t *testing.T) {
+	t.Run("consume option failure", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 10*time.Second)
+			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c, err := s.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if _, err := c.Consume(func(msg jetstream.Msg) {}, jetstream.PullExpiry(2*time.Second), jetstream.PullHeartbeat(2*time.Second)); !errors.Is(err, jetstream.ErrInvalidOption) {
+				t.Fatalf("Expected ErrInvalidOption, got: %v", err)
+			}
+			received := make(chan struct{}, 1)
+			cc, err := c.Consume(func(msg jetstream.Msg) {
+				select {
+				case received <- struct{}{}:
+				default:
+				}
+			})
+			if err != nil {
+				t.Fatalf("Expected Consume retry to succeed after failed start, got: %v", err)
+			}
+			defer cc.Stop()
+			if _, err := js.Publish(ctx, "FOO.1", []byte("hello")); err != nil {
+				t.Fatalf("Publish failed: %v", err)
+			}
+			select {
+			case <-received:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Expected message to be delivered after retry")
+			}
+		})
+	})
+
+	t.Run("consume inner failure", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 10*time.Second)
+			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c, err := s.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if _, err := c.Consume(func(msg jetstream.Msg) {}, jetstream.PullPriorityGroup("g1")); !errors.Is(err, jetstream.ErrInvalidOption) {
+				t.Fatalf("Expected ErrInvalidOption, got: %v", err)
+			}
+			cc, err := c.Consume(func(msg jetstream.Msg) {})
+			if err != nil {
+				t.Fatalf("Expected Consume retry to succeed after inner failure, got: %v", err)
+			}
+			cc.Stop()
+		})
+	})
+
+	t.Run("messages failure", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 10*time.Second)
+			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c, err := s.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if _, err := c.Messages(jetstream.PullPriorityGroup("g1")); !errors.Is(err, jetstream.ErrInvalidOption) {
+				t.Fatalf("Expected ErrInvalidOption, got: %v", err)
+			}
+			iter, err := c.Messages()
+			if err != nil {
+				t.Fatalf("Expected Messages retry to succeed after failed start, got: %v", err)
+			}
+			iter.Stop()
+		})
+	})
+
+	t.Run("fetch failure", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 10*time.Second)
+			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c, err := s.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if _, err := c.Fetch(1, jetstream.FetchMaxWait(2*time.Second), jetstream.FetchHeartbeat(2*time.Second)); !errors.Is(err, jetstream.ErrInvalidOption) {
+				t.Fatalf("Expected ErrInvalidOption, got: %v", err)
+			}
+			// A failed first Fetch must not lock the consumer into fetch mode.
+			cc, err := c.Consume(func(msg jetstream.Msg) {})
+			if err != nil {
+				t.Fatalf("Expected Consume to succeed after failed Fetch, got: %v", err)
+			}
+			cc.Stop()
+		})
+	})
+
+	t.Run("consume nil handler", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 10*time.Second)
+			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c, err := s.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			cc, err := c.Consume(nil)
+			if cc != nil {
+				cc.Stop()
+			}
+			if !errors.Is(err, jetstream.ErrHandlerRequired) {
+				t.Fatalf("Expected ErrHandlerRequired, got: %v", err)
+			}
+			cc, err = c.Consume(func(msg jetstream.Msg) {})
+			if err != nil {
+				t.Fatalf("Expected Consume retry to succeed after nil handler, got: %v", err)
+			}
+			cc.Stop()
+		})
+	})
+}

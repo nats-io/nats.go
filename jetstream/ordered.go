@@ -82,6 +82,9 @@ var (
 //
 // See [Consumer.Consume] for more details.
 func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (ConsumeContext, error) {
+	if handler == nil {
+		return nil, ErrHandlerRequired
+	}
 	c.Lock()
 	defer c.Unlock()
 	if (c.consumerType == consumerTypeNotSet || c.consumerType == consumerTypeConsume) && c.currentConsumer == nil {
@@ -95,11 +98,18 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 	if c.consumerType == consumerTypeFetch {
 		return nil, ErrOrderConsumerUsedAsFetch
 	}
-	c.consumerType = consumerTypeConsume
 	consumeOpts, err := parseConsumeOpts(true, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
 	}
+	// Remember the previous state so a failed start below does not leave
+	// the consumer marked as used, which would brick every retry.
+	prevType := c.consumerType
+	prevSubscription := c.subscription
+	prevErrHandler := c.userErrHandler
+	prevStopAfter := c.stopAfter
+	prevDelivered := c.deliveredMessages
+	c.consumerType = consumerTypeConsume
 	c.userErrHandler = consumeOpts.ErrHandler
 	c.stopAfter = max(consumeOpts.StopAfter, 0)
 	c.deliveredMessages = 0
@@ -158,6 +168,11 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 
 	cc, err := c.currentConsumer.Consume(internalHandler(c.serial), innerOpts()...)
 	if err != nil {
+		c.consumerType = prevType
+		c.subscription = prevSubscription
+		c.userErrHandler = prevErrHandler
+		c.stopAfter = prevStopAfter
+		c.deliveredMessages = prevDelivered
 		return nil, err
 	}
 	c.currentSub = cc.(*pullSubscription)
@@ -271,11 +286,18 @@ func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, er
 	if c.consumerType == consumerTypeFetch {
 		return nil, ErrOrderConsumerUsedAsFetch
 	}
-	c.consumerType = consumerTypeConsume
 	consumeOpts, err := parseMessagesOpts(true, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
 	}
+	// Remember the previous state so a failed start below does not leave
+	// the consumer marked as used, which would brick every retry.
+	prevType := c.consumerType
+	prevSubscription := c.subscription
+	prevErrHandler := c.userErrHandler
+	prevStopAfter := c.stopAfter
+	prevDelivered := c.deliveredMessages
+	c.consumerType = consumerTypeConsume
 	// Preserve the resolved heartbeat when creating the pull consumer.
 	opts = append(opts,
 		PullHeartbeat(consumeOpts.Heartbeat),
@@ -287,6 +309,11 @@ func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, er
 	c.userErrHandler = consumeOpts.ErrHandler
 	cc, err := c.currentConsumer.Messages(opts...)
 	if err != nil {
+		c.consumerType = prevType
+		c.subscription = prevSubscription
+		c.userErrHandler = prevErrHandler
+		c.stopAfter = prevStopAfter
+		c.deliveredMessages = prevDelivered
 		return nil, err
 	}
 	c.currentSub = cc.(*pullSubscription)
@@ -464,6 +491,8 @@ func (c *orderedConsumer) fetch(f func(*pullConsumer) (MessageBatch, error)) (Me
 			c.cursor.streamSeq = c.runningFetch.sseq
 		}
 	}
+	prevType := c.consumerType
+	prevSubscription := c.subscription
 	c.consumerType = consumerTypeFetch
 	sub := orderedSubscription{
 		consumer: c,
@@ -481,6 +510,12 @@ func (c *orderedConsumer) fetch(f func(*pullConsumer) (MessageBatch, error)) (Me
 	defer c.Unlock()
 	c.fetchInProgress = false
 	if err != nil {
+		// A failed first fetch must not lock the consumer into fetch
+		// mode; a consumer already used for fetching stays as is.
+		if prevType == consumerTypeNotSet {
+			c.consumerType = prevType
+			c.subscription = prevSubscription
+		}
 		return nil, err
 	}
 	c.runningFetch = msgs.(*fetchResult)
