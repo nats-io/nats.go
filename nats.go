@@ -4738,7 +4738,7 @@ func (h Header) Get(key string) string {
 	if h == nil {
 		return _EMPTY_
 	}
-	if v := h[key]; v != nil {
+	if v := h[key]; len(v) > 0 {
 		return v[0]
 	}
 	return _EMPTY_
