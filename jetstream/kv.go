@@ -1642,13 +1642,17 @@ func (kv *kvs) PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error {
 	var b strings.Builder
 	// Do actual purges here.
 	for _, entry := range deleteMarkers {
+		// The purge sequence is exclusive. Preserve revisions written after the scan.
+		seq := entry.Revision()
+		if olderThan <= 0 || !entry.Created().After(limit) {
+			seq++
+		} else if seq == 1 {
+			// There is nothing before the first revision. Older servers treat seq=1 as unbounded.
+			continue
+		}
 		b.WriteString(kv.pre)
 		b.WriteString(entry.Key())
-		purgeOpts := []StreamPurgeOpt{WithPurgeSubject(b.String())}
-		if olderThan > 0 && entry.Created().After(limit) {
-			purgeOpts = append(purgeOpts, WithPurgeKeep(1))
-		}
-		if err := kv.stream.Purge(ctx, purgeOpts...); err != nil {
+		if err := kv.stream.Purge(ctx, WithPurgeSubject(b.String()), WithPurgeSequence(seq)); err != nil {
 			return err
 		}
 		b.Reset()

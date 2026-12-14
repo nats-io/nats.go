@@ -970,6 +970,70 @@ func TestKeyValuePurgeDeletesMarkerThreshold(t *testing.T) {
 	})
 }
 
+func TestKeyValuePurgeDeletesPreservesNewerRevisions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+		age    time.Duration
+	}{
+		{"remove marker", false, -1},
+		{"keep marker", false, time.Hour},
+		{"legacy remove marker", true, -1},
+		{"legacy keep marker", true, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "TEST", History: 10})
+				expectOk(t, err)
+				_, err = kv.PutString(ctx, "key", "old")
+				expectOk(t, err)
+				expectOk(t, kv.Delete(ctx, "key"))
+				updates := []string{"recreated", "updated"}
+
+				// Recreate and update the key after the scan observes its delete marker.
+				beforePurge := func(subject string, _ []byte) {
+					if subject == "$JS.API.STREAM.PURGE.KV_TEST" {
+						for _, value := range updates {
+							_, err := kv.PutString(ctx, "key", value)
+							expectOk(t, err)
+						}
+					}
+				}
+				if tc.legacy {
+					legacyJS, err := nc.JetStream(nats.ClientTrace{RequestSent: beforePurge})
+					expectOk(t, err)
+					bucket, err := legacyJS.KeyValue("TEST")
+					expectOk(t, err)
+					err = bucket.PurgeDeletes(nats.Context(ctx), nats.DeleteMarkersOlderThan(tc.age))
+					expectOk(t, err)
+				} else {
+					tracedJS, err := jetstream.New(nc, jetstream.WithClientTrace(&jetstream.ClientTrace{RequestSent: beforePurge}))
+					expectOk(t, err)
+					bucket, err := tracedJS.KeyValue(ctx, "TEST")
+					expectOk(t, err)
+					err = bucket.PurgeDeletes(ctx, jetstream.DeleteMarkersOlderThan(tc.age))
+					expectOk(t, err)
+				}
+
+				history, err := kv.History(ctx, "key")
+				expectOk(t, err)
+				want := updates
+				if tc.age > 0 {
+					want = append([]string{""}, updates...) // delete marker
+				}
+				var got []string
+				for _, entry := range history {
+					got = append(got, string(entry.Value()))
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("Expected remaining values %q, got %q", want, got)
+				}
+			})
+		})
+	}
+}
+
 func TestKeyValueKeys(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx := newTesterCtx(t, 5*time.Second)
