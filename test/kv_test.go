@@ -1231,7 +1231,7 @@ func TestListKeyValueStores(t *testing.T) {
 			withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 				js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
 				expectOk(t, err)
-				// create stream without the chunk subject, but with KV_ prefix
+				// a stream with the KV_ prefix is listed whatever its subjects
 				_, err = js.AddStream(&nats.StreamConfig{Name: "KV_FOO", Subjects: []string{"FOO.*"}})
 				expectOk(t, err)
 				// create stream with chunk subject, but without "KV_" prefix
@@ -1248,15 +1248,15 @@ func TestListKeyValueStores(t *testing.T) {
 					}
 					names = append(names, name)
 				}
-				if len(names) != test.bucketsNum {
-					t.Fatalf("Invalid number of stream names; want: %d; got: %d", test.bucketsNum, len(names))
+				if len(names) != test.bucketsNum+1 {
+					t.Fatalf("Invalid number of stream names; want: %d; got: %d", test.bucketsNum+1, len(names))
 				}
 				infos := make([]nats.KeyValueStatus, 0)
 				for info := range js.KeyValueStores() {
 					infos = append(infos, info)
 				}
-				if len(infos) != test.bucketsNum {
-					t.Fatalf("Invalid number of streams; want: %d; got: %d", test.bucketsNum, len(infos))
+				if len(infos) != test.bucketsNum+1 {
+					t.Fatalf("Invalid number of streams; want: %d; got: %d", test.bucketsNum+1, len(infos))
 				}
 			})
 		})
@@ -1276,7 +1276,8 @@ func TestListKeyValueStoresIncludesMirrors(t *testing.T) {
 			Mirror: &nats.StreamSource{Name: "ORIGIN"},
 		})
 		expectOk(t, err)
-		// Neither of these streams is a bucket.
+		// Streams named KV_<name> are listed whatever their subjects, as nats.js,
+		// nats.java and the CLI list them. ORDERS is not listed.
 		_, err = js.AddStream(&nats.StreamConfig{Name: "KV_FOO", Subjects: []string{"FOO.*"}})
 		expectOk(t, err)
 		_, err = js.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"ORDERS.*"}})
@@ -1284,7 +1285,7 @@ func TestListKeyValueStoresIncludesMirrors(t *testing.T) {
 		_, err = js.AddStream(&nats.StreamConfig{Name: "KV_ORDERS", Mirror: &nats.StreamSource{Name: "ORDERS"}})
 		expectOk(t, err)
 
-		expected := []string{"MIRROR", "ORIGIN"}
+		expected := []string{"FOO", "MIRROR", "ORDERS", "ORIGIN"}
 
 		names := make([]string, 0)
 		for name := range js.KeyValueStoreNames() {
