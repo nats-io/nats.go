@@ -909,19 +909,17 @@ func (obs *obs) PutFile(file string, opts ...ObjectOpt) (*ObjectInfo, error) {
 
 // GetFile is a convenience function to pull and object and place in a file.
 func (obs *obs) GetFile(name, file string, opts ...GetObjectOpt) error {
-	// Expect file to be new.
+	result, err := obs.Get(name, opts...)
+	if err != nil {
+		return err
+	}
+	defer result.Close()
+
 	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-
-	result, err := obs.Get(name, opts...)
-	if err != nil {
-		os.Remove(f.Name())
-		return err
-	}
-	defer result.Close()
 
 	// Stream copy to the file.
 	_, err = io.Copy(f, result)

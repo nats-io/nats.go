@@ -221,6 +221,26 @@ func TestObjectGetFileReplacesExistingContents(t *testing.T) {
 	})
 }
 
+func TestObjectGetFileMissingObject(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		expectOk(t, err)
+		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "FILES"})
+		expectOk(t, err)
+
+		file := filepath.Join(t.TempDir(), "download")
+		want := []byte("previous contents")
+		expectOk(t, os.WriteFile(file, want, 0600))
+
+		expectErr(t, obs.GetFile("missing", file), nats.ErrObjectNotFound)
+		got, err := os.ReadFile(file)
+		expectOk(t, err)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("GetFile changed the destination: got %q, want %q", got, want)
+		}
+	})
+}
+
 func TestObjectFileBasics(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
