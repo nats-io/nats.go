@@ -757,9 +757,7 @@ func (js *jetStream) KeyValueStoreNames(ctx context.Context) KeyValueNamesLister
 		kvNames: make(chan string),
 	}
 	l := &streamLister{js: js}
-	streamsReq := streamsRequest{
-		Subject: fmt.Sprintf(kvSubjectsTmpl, "*"),
-	}
+	streamsReq := streamsRequest{}
 	go func() {
 		defer close(res.kvNames)
 		ctx, cancel := js.wrapContextWithoutDeadline(ctx)
@@ -797,9 +795,7 @@ func (js *jetStream) KeyValueStores(ctx context.Context) KeyValueLister {
 		kvs: make(chan KeyValueStatus),
 	}
 	l := &streamLister{js: js}
-	streamsReq := streamsRequest{
-		Subject: fmt.Sprintf(kvSubjectsTmpl, "*"),
-	}
+	streamsReq := streamsRequest{}
 	go func() {
 		defer close(res.kvs)
 		ctx, cancel := js.wrapContextWithoutDeadline(ctx)

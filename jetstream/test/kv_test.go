@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1487,7 +1488,7 @@ func TestListKeyValueStores(t *testing.T) {
 			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 				ctx := newTesterCtx(t, 30*time.Second)
 
-				// create stream without the chunk subject, but with KV_ prefix
+				// a stream with the KV_ prefix is listed whatever its subjects
 				_, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "KV_FOO", Subjects: []string{"FOO.*"}})
 				expectOk(t, err)
 				// create stream with chunk subject, but without "KV_" prefix
@@ -1508,8 +1509,8 @@ func TestListKeyValueStores(t *testing.T) {
 				if kvNames.Error() != nil {
 					t.Fatalf("Unexpected error: %v", kvNames.Error())
 				}
-				if len(names) != test.bucketsNum {
-					t.Fatalf("Invalid number of stream names; want: %d; got: %d", test.bucketsNum, len(names))
+				if len(names) != test.bucketsNum+1 {
+					t.Fatalf("Invalid number of stream names; want: %d; got: %d", test.bucketsNum+1, len(names))
 				}
 				infos := make([]jetstream.KeyValueStatus, 0)
 				kvInfos := js.KeyValueStores(ctx)
@@ -1519,12 +1520,59 @@ func TestListKeyValueStores(t *testing.T) {
 				if kvInfos.Error() != nil {
 					t.Fatalf("Unexpected error: %v", kvNames.Error())
 				}
-				if len(infos) != test.bucketsNum {
-					t.Fatalf("Invalid number of streams; want: %d; got: %d", test.bucketsNum, len(infos))
+				if len(infos) != test.bucketsNum+1 {
+					t.Fatalf("Invalid number of streams; want: %d; got: %d", test.bucketsNum+1, len(infos))
 				}
 			})
 		})
 	}
+}
+
+func TestListKeyValueStoresIncludesMirrors(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		_, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "ORIGIN"})
+		expectOk(t, err)
+		// A mirrored bucket has no subjects of its own.
+		_, err = js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket: "MIRROR",
+			Mirror: &jetstream.StreamSource{Name: "ORIGIN"},
+		})
+		expectOk(t, err)
+		// Streams named KV_<name> are listed whatever their subjects, as nats.js,
+		// nats.java and the CLI list them. ORDERS is not listed.
+		_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: "KV_FOO", Subjects: []string{"FOO.*"}})
+		expectOk(t, err)
+		_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"ORDERS.*"}})
+		expectOk(t, err)
+		_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: "KV_ORDERS", Mirror: &jetstream.StreamSource{Name: "ORDERS"}})
+		expectOk(t, err)
+
+		expected := []string{"FOO", "MIRROR", "ORDERS", "ORIGIN"}
+
+		kvNames := js.KeyValueStoreNames(ctx)
+		names := make([]string, 0)
+		for name := range kvNames.Name() {
+			names = append(names, name)
+		}
+		expectOk(t, kvNames.Error())
+		slices.Sort(names)
+		if !slices.Equal(names, expected) {
+			t.Fatalf("Expected bucket names %v, got %v", expected, names)
+		}
+
+		kvInfos := js.KeyValueStores(ctx)
+		names = names[:0]
+		for info := range kvInfos.Status() {
+			names = append(names, info.Bucket())
+		}
+		expectOk(t, kvInfos.Error())
+		slices.Sort(names)
+		if !slices.Equal(names, expected) {
+			t.Fatalf("Expected buckets %v, got %v", expected, names)
+		}
+	})
 }
 
 func TestListKeyValueStoresStopsWhenContextDone(t *testing.T) {
