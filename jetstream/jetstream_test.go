@@ -1025,3 +1025,31 @@ func TestPushSubscriptionHeartbeatTimerDoesNotBlockStop(t *testing.T) {
 		t.Fatal("heartbeat timer callback deadlocked waiting on full errs channel while holding lock")
 	}
 }
+
+// A refill sent while an earlier rejected pull awaits its retry has to be
+// covered by the heartbeat monitor, or a lost one would never be noticed.
+func TestMessagesNextMonitorsRefillAfterRejectedPull(t *testing.T) {
+	sub := &pullSubscription{
+		consumer:  &pullConsumer{},
+		msgs:      make(chan *nats.Msg),
+		errs:      make(chan error, 1),
+		done:      make(chan struct{}),
+		fetchNext: make(chan *pullRequest, 1),
+		consumeOpts: &consumeOpts{
+			MaxMessages:             10,
+			ThresholdMessages:       8,
+			Heartbeat:               50 * time.Millisecond,
+			ReportMissingHeartbeats: true,
+		},
+		pending: pendingMsgs{msgCount: 7},
+		retryAt: time.Now().Add(time.Minute),
+	}
+
+	_, err := sub.Next(NextMaxWait(time.Second))
+	if !errors.Is(err, ErrNoHeartbeat) {
+		t.Fatalf("Expected error: %v; got: %v", ErrNoHeartbeat, err)
+	}
+	if len(sub.fetchNext) != 1 {
+		t.Fatal("Expected a pull request to be queued")
+	}
+}

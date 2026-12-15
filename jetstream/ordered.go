@@ -96,7 +96,7 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 		return nil, ErrOrderConsumerUsedAsFetch
 	}
 	c.consumerType = consumerTypeConsume
-	consumeOpts, err := parseConsumeOpts(true, opts...)
+	consumeOpts, err := parseConsumeOpts(true, &ConsumerConfig{}, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
 	}
@@ -272,7 +272,7 @@ func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, er
 		return nil, ErrOrderConsumerUsedAsFetch
 	}
 	c.consumerType = consumerTypeConsume
-	consumeOpts, err := parseMessagesOpts(true, opts...)
+	consumeOpts, err := parseMessagesOpts(true, &ConsumerConfig{}, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
 	}
@@ -310,7 +310,7 @@ func (s *orderedSubscription) Next(opts ...NextOpt) (Msg, error) {
 			if errors.Is(err, ErrInvalidOption) {
 				return nil, err
 			}
-			if errors.Is(err, nats.ErrTimeout) {
+			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, ErrMaxRequestExceeded) {
 				return nil, err
 			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

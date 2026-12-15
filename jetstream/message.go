@@ -154,6 +154,7 @@ const (
 	consumerDeleted    = "consumer deleted"
 	leadershipChange   = "leadership change"
 	maxBytesExceeded   = "message size exceeds maxbytes"
+	maxRequestExceeded = "exceeded maxrequest"
 	batchCompleted     = "batch completed"
 	serverShutdown     = "server shutdown"
 )
@@ -501,6 +502,9 @@ func checkMsg(msg *nats.Msg) (bool, error) {
 	case statusPinIdMismatch:
 		return false, ErrPinIDMismatch
 	case statusConflict:
+		if strings.Contains(strings.ToLower(descr), maxRequestExceeded) {
+			return false, fmt.Errorf("%w: %s", ErrMaxRequestExceeded, descr)
+		}
 		if strings.Contains(strings.ToLower(descr), maxBytesExceeded) {
 			return false, ErrMaxBytesExceeded
 		}
