@@ -82,6 +82,9 @@ var (
 //
 // See [Consumer.Consume] for more details.
 func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (ConsumeContext, error) {
+	if handler == nil {
+		return nil, ErrHandlerRequired
+	}
 	c.Lock()
 	defer c.Unlock()
 	if (c.consumerType == consumerTypeNotSet || c.consumerType == consumerTypeConsume) && c.currentConsumer == nil {
@@ -95,7 +98,6 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 	if c.consumerType == consumerTypeFetch {
 		return nil, ErrOrderConsumerUsedAsFetch
 	}
-	c.consumerType = consumerTypeConsume
 	consumeOpts, err := parseConsumeOpts(true, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
@@ -161,6 +163,7 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 		return nil, err
 	}
 	c.currentSub = cc.(*pullSubscription)
+	c.consumerType = consumerTypeConsume
 
 	go func() {
 		// Replacing a consumer that no pull reached waits first, or pulls
@@ -271,7 +274,6 @@ func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, er
 	if c.consumerType == consumerTypeFetch {
 		return nil, ErrOrderConsumerUsedAsFetch
 	}
-	c.consumerType = consumerTypeConsume
 	consumeOpts, err := parseMessagesOpts(true, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
@@ -290,6 +292,7 @@ func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, er
 		return nil, err
 	}
 	c.currentSub = cc.(*pullSubscription)
+	c.consumerType = consumerTypeConsume
 
 	sub := &orderedSubscription{
 		consumer: c,
@@ -464,6 +467,7 @@ func (c *orderedConsumer) fetch(f func(*pullConsumer) (MessageBatch, error)) (Me
 			c.cursor.streamSeq = c.runningFetch.sseq
 		}
 	}
+	prevType := c.consumerType
 	c.consumerType = consumerTypeFetch
 	sub := orderedSubscription{
 		consumer: c,
@@ -481,6 +485,11 @@ func (c *orderedConsumer) fetch(f func(*pullConsumer) (MessageBatch, error)) (Me
 	defer c.Unlock()
 	c.fetchInProgress = false
 	if err != nil {
+		// A failed first fetch must not lock the consumer into fetch
+		// mode; a consumer already used for fetching stays as is.
+		if prevType == consumerTypeNotSet {
+			c.consumerType = prevType
+		}
 		return nil, err
 	}
 	c.runningFetch = msgs.(*fetchResult)
