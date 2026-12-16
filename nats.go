@@ -3135,6 +3135,13 @@ func (nc *Conn) checkForSecure() error {
 	// Check to see if we need to engage TLS
 	o := nc.Opts
 
+	// If TLS handshake first is true, we have already done the handshake,
+	// so we are done here. What the INFO says about TLS does not matter
+	// then: a server behind a proxy that terminates TLS announces none.
+	if o.Secure && o.TLSHandshakeFirst {
+		return nil
+	}
+
 	// Check for mismatch in setups
 	if o.Secure && !nc.info.TLSRequired && !nc.info.TLSAvailable {
 		host := nc.current.URL.Host
@@ -3148,11 +3155,6 @@ func (nc *Conn) checkForSecure() error {
 	}
 
 	if o.Secure {
-		// If TLS handshake first is true, we have already done
-		// the handshake, so we are done here.
-		if o.TLSHandshakeFirst {
-			return nil
-		}
 		// Need to rewrap with bufio
 		if err := nc.makeTLSConn(); err != nil {
 			return err
