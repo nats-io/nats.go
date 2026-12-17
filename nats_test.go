@@ -1497,7 +1497,7 @@ func TestNKeyOptionFromSeed(t *testing.T) {
 	}
 	os.Remove(seedFile)
 
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	seed, _ := kp.Seed()
 	seedFile = createTmpFile(t, seed)
 	opt, err := NkeyOptionFromSeed(seedFile)
