@@ -204,10 +204,10 @@ type (
 		// configured using DeleteMarkersOlderThan option to only remove delete
 		// markers older than a certain duration.
 		//
-		// [PurgeDeletes] is a destructive operation and will remove all entries
-		// with delete markers from the underlying stream. If the scan for delete
-		// markers is interrupted, PurgeDeletes purges nothing and returns the
-		// context error or [ErrKeyWatcherClosed].
+		// [PurgeDeletes] removes revisions up to each observed delete marker from
+		// the underlying stream, preserving newer revisions. If the scan for
+		// delete markers is interrupted, PurgeDeletes purges nothing and returns
+		// the context error or [ErrKeyWatcherClosed].
 		PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error
 
 		// Status retrieves the status and configuration of a bucket.
@@ -1638,13 +1638,22 @@ func (kv *kvs) PurgeDeletes(ctx context.Context, opts ...KVPurgeOpt) error {
 	var b strings.Builder
 	// Do actual purges here.
 	for _, entry := range deleteMarkers {
+		// The sequence bound is exclusive. Advance it to remove an eligible marker.
+		sequence := entry.Revision()
+		if olderThan < 0 || !entry.Created().After(limit) {
+			sequence++
+		}
+		if sequence == 0 {
+			return fmt.Errorf("nats: cannot bound purge for key %q at revision %d", entry.Key(), entry.Revision())
+		}
+		if sequence == 1 {
+			// There is no history before the first revision. Older servers
+			// treat a bound of 1 as an unbounded purge.
+			continue
+		}
 		b.WriteString(kv.pre)
 		b.WriteString(entry.Key())
-		purgeOpts := []StreamPurgeOpt{WithPurgeSubject(b.String())}
-		if olderThan > 0 && entry.Created().After(limit) {
-			purgeOpts = append(purgeOpts, WithPurgeKeep(1))
-		}
-		if err := kv.stream.Purge(ctx, purgeOpts...); err != nil {
+		if err := kv.stream.Purge(ctx, WithPurgeSubject(b.String()), WithPurgeSequence(sequence)); err != nil {
 			return err
 		}
 		b.Reset()

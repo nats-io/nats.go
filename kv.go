@@ -89,7 +89,9 @@ type KeyValue interface {
 	History(key string, opts ...WatchOpt) ([]KeyValueEntry, error)
 	// Bucket returns the current bucket name.
 	Bucket() string
-	// PurgeDeletes will remove all current delete markers.
+	// PurgeDeletes removes revisions up to each observed delete marker,
+	// preserving newer revisions. It keeps recent markers according to
+	// DeleteMarkersOlderThan.
 	PurgeDeletes(opts ...PurgeOpt) error
 	// Status retrieves the status and configuration of a bucket
 	Status() (KeyValueStatus, error)
@@ -931,13 +933,22 @@ func (kv *kvs) PurgeDeletes(opts ...PurgeOpt) error {
 		purgeOpts = append(purgeOpts, Context(o.ctx))
 	}
 	for _, entry := range deleteMarkers {
+		// The sequence bound is exclusive. Advance it to remove an eligible marker.
+		sequence := entry.Revision()
+		if olderThan < 0 || !entry.Created().After(limit) {
+			sequence++
+		}
+		if sequence == 0 {
+			return fmt.Errorf("nats: cannot bound purge for key %q at revision %d", entry.Key(), entry.Revision())
+		}
+		// Older servers ignore a sequence limit of 1. Nothing precedes it.
+		if sequence == 1 {
+			continue
+		}
 		b.WriteString(kv.pre)
 		b.WriteString(entry.Key())
 		pr.Subject = b.String()
-		pr.Keep = 0
-		if olderThan > 0 && entry.Created().After(limit) {
-			pr.Keep = 1
-		}
+		pr.Sequence = sequence
 		if err := kv.js.purgeStream(kv.stream, &pr, purgeOpts...); err != nil {
 			return err
 		}

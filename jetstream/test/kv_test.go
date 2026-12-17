@@ -971,6 +971,81 @@ func TestKeyValuePurgeDeletesMarkerThreshold(t *testing.T) {
 	})
 }
 
+func TestKeyValuePurgeDeletesPreservesConcurrentWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		opts       []jetstream.KVPurgeOpt
+		keepMarker bool
+	}{
+		{name: "remove marker", opts: []jetstream.KVPurgeOpt{jetstream.DeleteMarkersOlderThan(-1)}},
+		{name: "keep recent marker", keepMarker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 5*time.Second)
+				kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "KVS", History: 5})
+				expectOk(t, err)
+				_, err = kv.PutString(ctx, "key", "old")
+				expectOk(t, err)
+				expectOk(t, kv.Delete(ctx, "key"))
+
+				var revisions []uint64
+				cleanerJS, err := jetstream.New(nc, jetstream.WithClientTrace(&jetstream.ClientTrace{
+					RequestSent: func(subject string, _ []byte) {
+						if subject == "$JS.API.STREAM.PURGE.KV_KVS" {
+							// Write after the scan, before the purge reaches the server.
+							for _, value := range []string{"fresh1", "fresh2"} {
+								revision, err := kv.PutString(ctx, "key", value)
+								expectOk(t, err)
+								revisions = append(revisions, revision)
+							}
+						}
+					},
+				}))
+				expectOk(t, err)
+				cleaner, err := cleanerJS.KeyValue(ctx, "KVS")
+				expectOk(t, err)
+				expectOk(t, cleaner.PurgeDeletes(ctx, tc.opts...))
+				if len(revisions) != 2 {
+					t.Fatalf("Expected 2 acknowledged writes during cleanup, got %v", revisions)
+				}
+
+				entries, err := kv.History(ctx, "key")
+				expectOk(t, err)
+				if tc.keepMarker {
+					if len(entries) == 0 || entries[0].Operation() != jetstream.KeyValueDelete {
+						t.Fatalf("Expected recent delete marker to be retained, got %v", entries)
+					}
+					entries = entries[1:]
+				}
+				got := make([]uint64, 0, len(entries))
+				for _, entry := range entries {
+					got = append(got, entry.Revision())
+				}
+				if !slices.Equal(got, revisions) {
+					t.Fatalf("Expected concurrent revisions %v, got %v", revisions, got)
+				}
+			})
+		})
+	}
+}
+
+func TestKeyValuePurgeDeletesKeepsFirstRevisionMarker(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 5*time.Second)
+		kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "KVS"})
+		expectOk(t, err)
+		expectOk(t, kv.Delete(ctx, "key"))
+
+		expectOk(t, kv.PurgeDeletes(ctx))
+		entries, err := kv.History(ctx, "key")
+		expectOk(t, err)
+		if len(entries) != 1 || entries[0].Revision() != 1 || entries[0].Operation() != jetstream.KeyValueDelete {
+			t.Fatalf("Expected delete marker at revision 1, got %v", entries)
+		}
+	})
+}
+
 func TestKeyValueKeys(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx := newTesterCtx(t, 5*time.Second)

@@ -810,6 +810,40 @@ func TestKeyValuePurgeDeletesMarkerThreshold(t *testing.T) {
 	})
 }
 
+func TestKeyValuePurgeDeletesPreservesConcurrentWrite(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		expectOk(t, err)
+		kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "KVS", History: 5})
+		expectOk(t, err)
+		_, err = kv.PutString("key", "old")
+		expectOk(t, err)
+		expectOk(t, kv.Delete("key"))
+
+		var revision uint64
+		cleanupJS, err := nc.JetStream(&nats.ClientTrace{
+			RequestSent: func(subject string, _ []byte) {
+				if subject == "$JS.API.STREAM.PURGE.KV_KVS" {
+					// Write after cleanup has scanned the marker, before it purges.
+					rev, err := kv.PutString("key", "new")
+					expectOk(t, err)
+					revision = rev
+				}
+			},
+		})
+		expectOk(t, err)
+		cleanupKV, err := cleanupJS.KeyValue("KVS")
+		expectOk(t, err)
+		expectOk(t, cleanupKV.PurgeDeletes(nats.DeleteMarkersOlderThan(-1)))
+
+		entries, err := kv.History("key")
+		expectOk(t, err)
+		if len(entries) != 1 || entries[0].Revision() != revision || string(entries[0].Value()) != "new" {
+			t.Fatalf("Expected only acknowledged revision %d with value %q, got %+v", revision, "new", entries)
+		}
+	})
+}
+
 func TestKeyValueKeys(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
