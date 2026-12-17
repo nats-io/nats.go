@@ -14,7 +14,7 @@ $(error could not parse the tester image from .github/workflows/ci.yaml)
 endif
 TESTER_NAME    ?= nats-tester
 TESTER_NETWORK ?= nats-tester-net
-GO_IMAGE       ?= golang:1.26-alpine
+GO_IMAGE       ?= golang:1.27-alpine
 
 # T limits the run to a single test (-run, verbose); PKG limits the packages.
 TESTER_NATS_URL ?= nats://localhost:4222
