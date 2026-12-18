@@ -290,6 +290,13 @@ type (
 	KeyLister interface {
 		Keys() <-chan string
 		Stop() error
+		// Error returns the error that ended the listing, if any. It is
+		// only valid after the Keys channel has been closed: a nil error
+		// means every initial key was delivered, while a non-nil error
+		// (the context error, or [ErrKeyWatcherClosed] if the watcher
+		// closed first) means the keys received are incomplete. Stopping
+		// the lister with Stop does not set an error.
+		Error() error
 	}
 
 	// KeyValueLister is used to retrieve a list of key value stores. It returns
@@ -1475,6 +1482,9 @@ type keyLister struct {
 	keys     chan string
 	stop     chan struct{}
 	stopOnce sync.Once
+	// err is set by the forwarding goroutine before it closes keys, so
+	// reading it after the channel closes is safe.
+	err error
 }
 
 // ListKeys will return all keys.
@@ -1513,7 +1523,23 @@ func newKeyLister(ctx context.Context, watcher KeyWatcher) *keyLister {
 
 		for {
 			select {
-			case entry := <-watcher.Updates():
+			case entry, ok := <-watcher.Updates():
+				if !ok {
+					// The watcher closed before the initial-values
+					// marker: the listing is incomplete. A closed
+					// channel also yields nil, so this must not be
+					// mistaken for the marker below.
+					select {
+					case <-kl.stop:
+					default:
+						if err := ctx.Err(); err != nil {
+							kl.err = err
+						} else {
+							kl.err = ErrKeyWatcherClosed
+						}
+					}
+					return
+				}
 				if entry == nil { // Indicates all initial values are received
 					return
 				}
@@ -1522,11 +1548,13 @@ func newKeyLister(ctx context.Context, watcher KeyWatcher) *keyLister {
 				case <-kl.stop:
 					return
 				case <-ctx.Done():
+					kl.err = ctx.Err()
 					return
 				}
 			case <-kl.stop:
 				return
 			case <-ctx.Done():
+				kl.err = ctx.Err()
 				return
 			}
 		}
@@ -1537,6 +1565,10 @@ func newKeyLister(ctx context.Context, watcher KeyWatcher) *keyLister {
 
 func (kl *keyLister) Keys() <-chan string {
 	return kl.keys
+}
+
+func (kl *keyLister) Error() error {
+	return kl.err
 }
 
 func (kl *keyLister) Stop() error {
