@@ -237,8 +237,7 @@ func TestUserCredentialsChainedFile(t *testing.T) {
 	chainedFile = createTmpFileTS(t, []byte("invalid content"))
 	defer os.Remove(chainedFile)
 	nc, err = nats.Connect(clientURL, nats.UserCredentials(chainedFile))
-	if err == nil || !strings.Contains(err.Error(),
-		"error signing nonce: unable to extract key pair from file") {
+	if !errors.Is(err, nkeys.ErrNoJWTFound) {
 		if nc != nil {
 			nc.Close()
 		}
@@ -421,9 +420,9 @@ func TestNkeyAuth(t *testing.T) {
 }
 
 func TestProxySignature(t *testing.T) {
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	pub, _ := kp.PublicKey()
-	untrusted, _ := nkeys.CreateUser()
+	untrusted, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 
 	authBody := `authorization {
   users: [
@@ -479,7 +478,7 @@ func TestProxySignature(t *testing.T) {
 }
 
 func TestProxySignatureNotSupported(t *testing.T) {
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 
 	// Without trusted proxies or nkeys, the server sends no nonce.
 	authBody := `authorization {
