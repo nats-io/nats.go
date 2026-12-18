@@ -810,6 +810,61 @@ func TestKeyValuePurgeDeletesMarkerThreshold(t *testing.T) {
 	})
 }
 
+func TestKeyValuePurgeDeletesPreservesNewerRevisions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+	}{
+		{"remove marker", -1},
+		{"keep marker", time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+				expectOk(t, err)
+				kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "TEST", History: 10})
+				expectOk(t, err)
+				_, err = kv.PutString("key", "old")
+				expectOk(t, err)
+				expectOk(t, kv.Delete("key"))
+				updates := []string{"recreated", "updated"}
+
+				// Recreate and update the key after the scan observes its delete marker.
+				beforePurge := func(subject string, _ []byte) {
+					if subject == "$JS.API.STREAM.PURGE.KV_TEST" {
+						for _, value := range updates {
+							_, err := kv.PutString("key", value)
+							expectOk(t, err)
+						}
+					}
+				}
+				tracedJS, err := nc.JetStream(nats.ClientTrace{RequestSent: beforePurge})
+				expectOk(t, err)
+				bucket, err := tracedJS.KeyValue("TEST")
+				expectOk(t, err)
+				err = bucket.PurgeDeletes(nats.Context(ctx), nats.DeleteMarkersOlderThan(tc.age))
+				expectOk(t, err)
+
+				history, err := kv.History("key", nats.Context(ctx))
+				expectOk(t, err)
+				want := updates
+				if tc.age > 0 {
+					want = append([]string{""}, updates...) // delete marker
+				}
+				var got []string
+				for _, entry := range history {
+					got = append(got, string(entry.Value()))
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("Expected remaining values %q, got %q", want, got)
+				}
+			})
+		})
+	}
+}
+
 func TestKeyValueKeys(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
