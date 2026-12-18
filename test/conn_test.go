@@ -3830,6 +3830,67 @@ func TestTLSHandshakeFirstEOFAfterHandshake(t *testing.T) {
 	}
 }
 
+func TestTLSHandshakeFirstBehindTLSTerminatingProxy(t *testing.T) {
+	// A proxy (like HAProxy or Traefik) terminates TLS and passes plain TCP
+	// on to a server that has no TLS of its own, so the INFO of the server
+	// announces none. The client has done the handshake with the proxy
+	// before it reads that INFO, and should connect.
+	c := newTester(t)
+	inst := c.CreateServer(t, false)
+	t.Cleanup(func() { inst.Destroy(t) })
+	backend := net.JoinHostPort(hostFromURL(inst.Servers[0].URL), fmt.Sprintf("%d", inst.Servers[0].Port))
+
+	cert, err := tls.LoadX509KeyPair("./configs/certs/server.pem", "./configs/certs/key.pem")
+	if err != nil {
+		t.Fatalf("Can't load server cert: %v", err)
+	}
+	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatalf("Could not listen: %v", err)
+	}
+	defer l.Close()
+
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				srv, err := net.Dial("tcp", backend)
+				if err != nil {
+					return
+				}
+				defer srv.Close()
+				go io.Copy(srv, conn)
+				io.Copy(conn, srv)
+			}()
+		}
+	}()
+
+	nc, err := nats.Connect(
+		fmt.Sprintf("nats://localhost:%d", l.Addr().(*net.TCPAddr).Port),
+		nats.RootCAs("./configs/certs/ca.pem"),
+		nats.TLSHandshakeFirst(),
+	)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	defer nc.Close()
+
+	state, err := nc.TLSConnectionState()
+	if err != nil {
+		t.Fatalf("Expected connection state: %v", err)
+	}
+	if !state.HandshakeComplete {
+		t.Fatalf("Expected valid connection state")
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("Unexpected error on flush: %v", err)
+	}
+}
+
 func TestTLSHandshakeFirstMTLSReject(t *testing.T) {
 	// Test that when the NATS server itself does mTLS verification
 	// and rejects the client cert, the error is a clear TLS alert
