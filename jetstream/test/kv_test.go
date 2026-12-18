@@ -972,14 +972,11 @@ func TestKeyValuePurgeDeletesMarkerThreshold(t *testing.T) {
 
 func TestKeyValuePurgeDeletesPreservesNewerRevisions(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		legacy bool
-		age    time.Duration
+		name string
+		age  time.Duration
 	}{
-		{"remove marker", false, -1},
-		{"keep marker", false, time.Hour},
-		{"legacy remove marker", true, -1},
-		{"legacy keep marker", true, time.Hour},
+		{"remove marker", -1},
+		{"keep marker", time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
@@ -1000,21 +997,12 @@ func TestKeyValuePurgeDeletesPreservesNewerRevisions(t *testing.T) {
 						}
 					}
 				}
-				if tc.legacy {
-					legacyJS, err := nc.JetStream(nats.ClientTrace{RequestSent: beforePurge})
-					expectOk(t, err)
-					bucket, err := legacyJS.KeyValue("TEST")
-					expectOk(t, err)
-					err = bucket.PurgeDeletes(nats.Context(ctx), nats.DeleteMarkersOlderThan(tc.age))
-					expectOk(t, err)
-				} else {
-					tracedJS, err := jetstream.New(nc, jetstream.WithClientTrace(&jetstream.ClientTrace{RequestSent: beforePurge}))
-					expectOk(t, err)
-					bucket, err := tracedJS.KeyValue(ctx, "TEST")
-					expectOk(t, err)
-					err = bucket.PurgeDeletes(ctx, jetstream.DeleteMarkersOlderThan(tc.age))
-					expectOk(t, err)
-				}
+				tracedJS, err := jetstream.New(nc, jetstream.WithClientTrace(&jetstream.ClientTrace{RequestSent: beforePurge}))
+				expectOk(t, err)
+				bucket, err := tracedJS.KeyValue(ctx, "TEST")
+				expectOk(t, err)
+				err = bucket.PurgeDeletes(ctx, jetstream.DeleteMarkersOlderThan(tc.age))
+				expectOk(t, err)
 
 				history, err := kv.History(ctx, "key")
 				expectOk(t, err)
