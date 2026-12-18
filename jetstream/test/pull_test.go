@@ -4424,6 +4424,216 @@ func sendStatuses(t *testing.T, nc *nats.Conn, inbox string, codes ...string) {
 	}
 }
 
+func TestPullConsumerRetriesAfterMaxWaiting(t *testing.T) {
+	for _, mode := range []string{"Messages", "Consume"} {
+		t.Run(mode, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				consumer, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "worker", MaxWaiting: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pulls := watchPulls(t, nc)
+				defer pulls.Unsubscribe()
+				first, err := consumer.Fetch(1, jetstream.FetchMaxWait(8*time.Second))
+				if err != nil {
+					t.Fatal(err)
+				}
+				nextPull(t, pulls)
+				checkFor(t, time.Second, 10*time.Millisecond, func() error {
+					info, err := consumer.Info(ctx)
+					if err != nil {
+						return err
+					}
+					if info.NumWaiting != 1 {
+						return fmt.Errorf("expected one waiting pull, got %d", info.NumWaiting)
+					}
+					return nil
+				})
+
+				var iter jetstream.MessagesContext
+				msgs := make(chan jetstream.Msg, 1)
+				if mode == "Messages" {
+					iter, err = consumer.Messages(jetstream.PullHeartbeat(500 * time.Millisecond))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer iter.Stop()
+					if _, err := iter.Next(jetstream.NextContext(ctx)); !errors.Is(err, jetstream.ErrNoHeartbeat) {
+						t.Fatalf("Expected missing heartbeat after the server rejected the pull, got %v", err)
+					}
+				} else {
+					errs := make(chan error, 1)
+					cc, err := consumer.Consume(func(msg jetstream.Msg) {
+						msgs <- msg
+					}, jetstream.PullHeartbeat(500*time.Millisecond), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+						select {
+						case errs <- err:
+						default:
+						}
+					}))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer cc.Stop()
+					waitForErr(t, errs, cc.Closed(), jetstream.ErrNoHeartbeat)
+				}
+				nextPull(t, pulls)
+				if _, err := js.Publish(ctx, "orders.1", []byte("occupying pull")); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case msg := <-first.Messages():
+					if msg == nil || string(msg.Data()) != "occupying pull" {
+						t.Fatalf("Expected delivery to the pull occupying the waiting slot, got %v", msg)
+					}
+					if err := msg.Ack(); err != nil {
+						t.Fatal(err)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if _, err := js.Publish(ctx, "orders.1", []byte("retried pull")); err != nil {
+					t.Fatal(err)
+				}
+				var msg jetstream.Msg
+				if iter != nil {
+					msg, err = iter.Next(jetstream.NextContext(ctx))
+					if err != nil {
+						t.Fatalf("Expected the iterator to retry after the waiting slot opened: %v", err)
+					}
+				} else {
+					select {
+					case msg = <-msgs:
+					case <-time.After(3 * time.Second):
+						t.Fatal("Expected Consume to retry after the waiting slot opened")
+					}
+				}
+				if string(msg.Data()) != "retried pull" {
+					t.Fatalf("Unexpected message %q", msg.Data())
+				}
+			})
+		})
+	}
+}
+
+func TestPullConsumerIgnoresLateExpiryAfterMissedHeartbeat(t *testing.T) {
+	for _, mode := range []string{"Messages", "Consume"} {
+		t.Run(mode, func(t *testing.T) {
+			withJSCluster(t, 3, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream, inst *testservice.Instance) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}, Replicas: 3})
+				if err != nil {
+					t.Fatal(err)
+				}
+				consumer, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "worker"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Only the test responds to pulls, so it can delay the expiry
+				// status until after the client has reported a missed heartbeat.
+				if err := stream.DeleteConsumer(ctx, "worker"); err != nil {
+					t.Fatal(err)
+				}
+				// Send the delayed response from a different server to
+				// exercise late replies routed toward a retired inbox.
+				responderURL := inst.Servers[0].URL
+				if responderURL == nc.ConnectedUrl() {
+					responderURL = inst.Servers[1].URL
+				}
+				responder, err := nats.Connect(responderURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer responder.Close()
+				pulls := watchPulls(t, nc)
+				defer pulls.Unsubscribe()
+
+				const heartbeat = 500 * time.Millisecond
+				errs := make(chan error, 1)
+				msgs := make(chan jetstream.Msg, 1)
+				if mode == "Messages" {
+					iter, err := consumer.Messages(jetstream.PullMaxMessages(1), jetstream.PullHeartbeat(heartbeat))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer iter.Stop()
+					go func() {
+						for {
+							msg, err := iter.Next(jetstream.NextContext(ctx))
+							if msg != nil {
+								msgs <- msg
+								return
+							}
+							select {
+							case errs <- err:
+							case <-ctx.Done():
+								return
+							}
+							if !errors.Is(err, jetstream.ErrNoHeartbeat) {
+								return
+							}
+						}
+					}()
+				} else {
+					cc, err := consumer.Consume(func(msg jetstream.Msg) {
+						msgs <- msg
+					}, jetstream.PullMaxMessages(1), jetstream.PullHeartbeat(heartbeat), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+						select {
+						case errs <- err:
+						case <-ctx.Done():
+						}
+					}))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer cc.Stop()
+				}
+
+				oldInbox := nextPull(t, pulls)
+				select {
+				case err := <-errs:
+					if !errors.Is(err, jetstream.ErrNoHeartbeat) {
+						t.Fatalf("Expected ErrNoHeartbeat, got %v", err)
+					}
+				case <-ctx.Done():
+					t.Fatal("Expected a missing heartbeat error")
+				}
+
+				inbox := nextPull(t, pulls)
+				if err := responder.PublishMsg(&nats.Msg{Subject: oldInbox, Header: nats.Header{
+					"Status":                {"408"},
+					"Description":           {"Request Timeout"},
+					"Nats-Pending-Messages": {"1"},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				if pull, err := pulls.NextMsg(heartbeat / 2); !errors.Is(err, nats.ErrTimeout) {
+					t.Fatalf("Late expiry triggered an extra pull: %v, %v", pull, err)
+				}
+				if inbox == oldInbox {
+					t.Fatalf("Replacement pull reused the expired inbox %q", inbox)
+				}
+				if err := responder.Publish(inbox, []byte("message after expiry")); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case msg := <-msgs:
+					if string(msg.Data()) != "message after expiry" {
+						t.Fatalf("Unexpected message %q", msg.Data())
+					}
+				case <-ctx.Done():
+					t.Fatal("Expected delivery on the replacement pull")
+				}
+			})
+		})
+	}
+}
+
 // TestPullConsumerResourceCheckTrigger checks when 503s lead to a consumer
 // info request. The test subscribes to the pull requests itself, so the
 // server never answers one with a 503, and its consumer is deleted before
