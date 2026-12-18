@@ -306,6 +306,48 @@ func TestWSDataBeforeCloseFrame(t *testing.T) {
 	}
 }
 
+// dataWithEOFReader returns all its data together with io.EOF.
+type dataWithEOFReader struct {
+	data []byte
+}
+
+func (r *dataWithEOFReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, io.EOF
+}
+
+func TestWSDataWithUnderlyingEOF(t *testing.T) {
+	errMsg := []byte("-ERR 'Authorization Violation'\r\n")
+	errFrame := append([]byte{byte(wsBinaryMessage) | wsFinalBit, byte(len(errMsg))}, errMsg...)
+	closeBody := "Authentication Failure"
+	closeFrame := append([]byte{byte(wsCloseMessage) | wsFinalBit, byte(2 + len(closeBody)), 0x03, 0xE8}, closeBody...)
+
+	for _, test := range []struct {
+		name string
+		data []byte
+	}{
+		{"data frame only", errFrame},
+		{"data and close frames", append(bytes.Clone(errFrame), closeFrame...)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := wsNewReader(&dataWithEOFReader{data: test.data})
+			p := make([]byte, 100)
+
+			n, err := r.Read(p)
+			if err != nil {
+				t.Fatalf("Expected data to be returned before EOF, got error: %v", err)
+			}
+			if !bytes.Equal(p[:n], errMsg) {
+				t.Fatalf("Expected %q, got %q", errMsg, p[:n])
+			}
+			if n, err = r.Read(p); err != io.EOF || n != 0 {
+				t.Fatalf("Expected io.EOF, got n=%v err=%v", n, err)
+			}
+		})
+	}
+}
+
 func TestWSCloseReplyWithoutStatus(t *testing.T) {
 	mr := &fakeReader{ch: make(chan []byte, 1)}
 	defer mr.close()
