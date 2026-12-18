@@ -520,3 +520,62 @@ func TestPushConsumerErrHandlerStopNoDeadlock(t *testing.T) {
 		}
 	})
 }
+
+func TestPushConsumerMessageWithStatusHeader(t *testing.T) {
+	// A stream message may have its own "Status" header. It must be
+	// delivered, not taken for a status message from the server.
+	for _, test := range []struct {
+		name        string
+		data        []byte
+		headersOnly bool
+	}{
+		{"with payload", []byte("order 1"), false},
+		{"no payload", nil, false},
+		{"headers only", []byte("order 1"), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				msg := nats.NewMsg("FOO")
+				msg.Header.Set("Status", "active")
+				msg.Data = test.data
+				if _, err := js.PublishMsg(ctx, msg); err != nil {
+					t.Fatalf("Unexpected error during publish: %v", err)
+				}
+				c, err := s.CreatePushConsumer(ctx, jetstream.ConsumerConfig{
+					DeliverSubject: nats.NewInbox(),
+					AckPolicy:      jetstream.AckExplicitPolicy,
+					HeadersOnly:    test.headersOnly,
+				})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+
+				msgs := make(chan jetstream.Msg, 1)
+				cc, err := c.Consume(func(msg jetstream.Msg) {
+					msgs <- msg
+				})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				defer cc.Stop()
+
+				select {
+				case msg := <-msgs:
+					if status := msg.Headers().Get("Status"); status != "active" {
+						t.Fatalf("Expected Status header %q; got %q", "active", status)
+					}
+					if err := msg.Ack(); err != nil {
+						t.Fatalf("Unexpected error on ack: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("Timed out waiting for the message")
+				}
+			})
+		})
+	}
+}
