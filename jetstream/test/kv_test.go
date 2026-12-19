@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2382,6 +2383,114 @@ func TestKeyValueKeysDeduplicate(t *testing.T) {
 		}
 
 		close(done)
+	})
+}
+
+func TestKeyValueKeysConcurrentRewrite(t *testing.T) {
+	startRewriters := func(ctx context.Context, kv jetstream.KeyValue, keys ...string) func() {
+		var stop atomic.Bool
+		done := make(chan struct{}, len(keys))
+		for _, k := range keys {
+			go func() {
+				defer func() { done <- struct{}{} }()
+				for !stop.Load() {
+					_, _ = kv.Put(ctx, k, []byte("v"))
+				}
+			}()
+		}
+		return func() {
+			stop.Store(true)
+			for range len(keys) {
+				<-done
+			}
+		}
+	}
+
+	t.Run("Keys and ListKeys during single-key rewrite", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 30*time.Second)
+			kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "repro"})
+			expectOk(t, err)
+
+			want := []string{"a", "b", "c"}
+			for _, k := range want {
+				_, err := kv.Put(ctx, k, []byte("v"))
+				expectOk(t, err)
+			}
+
+			stopRewriters := startRewriters(ctx, kv, "b")
+			defer stopRewriters()
+
+			for i := range 2000 {
+				keys, err := kv.Keys(ctx)
+				expectOk(t, err)
+				if !slices.Equal(keys, want) {
+					t.Fatalf("Keys() iteration %d: want %v, got %v", i, want, keys)
+				}
+			}
+
+			for i := range 200 {
+				kl, err := kv.ListKeys(ctx)
+				expectOk(t, err)
+				var got []string
+				for k := range kl.Keys() {
+					got = append(got, k)
+				}
+				slices.Sort(got)
+				got = slices.Compact(got)
+				if !slices.Equal(got, want) {
+					t.Fatalf("ListKeys() iteration %d: want %v, got %v", i, want, got)
+				}
+			}
+		})
+	})
+
+	t.Run("multi-key concurrent rewrites", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 30*time.Second)
+			kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "repro_multi"})
+			expectOk(t, err)
+
+			want := []string{"a", "b", "c", "d"}
+			for _, k := range want {
+				_, err := kv.Put(ctx, k, []byte("v"))
+				expectOk(t, err)
+			}
+
+			stopRewriters := startRewriters(ctx, kv, "b", "c")
+			defer stopRewriters()
+
+			for i := range 500 {
+				keys, err := kv.Keys(ctx)
+				expectOk(t, err)
+				if !slices.Equal(keys, want) {
+					t.Fatalf("Keys() iteration %d: want %v, got %v", i, want, keys)
+				}
+			}
+		})
+	})
+
+	t.Run("single-key bucket rewrite", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 30*time.Second)
+			kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "repro_single"})
+			expectOk(t, err)
+
+			want := []string{"b"}
+			_, err = kv.Put(ctx, "b", []byte("v"))
+			expectOk(t, err)
+
+			stopRewriters := startRewriters(ctx, kv, "b")
+			defer stopRewriters()
+
+			for i := range 500 {
+				keys, err := kv.Keys(ctx)
+				expectOk(t, err)
+				if !slices.Equal(keys, want) {
+					t.Fatalf("Keys() iteration %d: want %v, got %v", i, want, keys)
+				}
+			}
+		})
 	})
 }
 
