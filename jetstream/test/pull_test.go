@@ -562,6 +562,57 @@ func TestPullConsumerMessagesConcurrentStopAndDrain(t *testing.T) {
 	})
 }
 
+func TestPullConsumerFetchAlreadyCanceled(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 5*time.Second)
+		stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "EVENTS", Subjects: []string{"events"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckNonePolicy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.Publish(ctx, "events", []byte("first")); err != nil {
+			t.Fatal(err)
+		}
+
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		opt := jetstream.FetchContext(canceled)
+		// A pull can advance the consumer even if cancellation wins the
+		// race with the reply. Check the sends instead of relying on timing.
+		before := nc.Stats().OutMsgs
+		for _, fetch := range []struct {
+			name string
+			fn   func(int, ...jetstream.FetchOpt) (jetstream.MessageBatch, error)
+			n    int
+		}{
+			{"Fetch", c.Fetch, 1},
+			{"FetchBytes", c.FetchBytes, 1024},
+		} {
+			batch, err := fetch.fn(fetch.n, opt)
+			if err != nil {
+				t.Fatalf("%s: %v", fetch.name, err)
+			}
+			if _, ok := <-batch.Messages(); ok || !errors.Is(batch.Error(), context.Canceled) {
+				t.Fatalf("%s: expected an empty canceled batch, got message=%t, error=%v", fetch.name, ok, batch.Error())
+			}
+		}
+		if _, err := c.Next(opt); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Next: expected context.Canceled, got %v", err)
+		}
+		if sent := nc.Stats().OutMsgs - before; sent != 0 {
+			t.Fatalf("Already canceled fetches sent %d requests", sent)
+		}
+
+		msg, err := c.Next(jetstream.FetchMaxWait(time.Second))
+		if err != nil || string(msg.Data()) != "first" {
+			t.Fatalf("Expected the first message to remain available, got %v, %v", msg, err)
+		}
+	})
+}
+
 func TestPullConsumerFetchRace(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx := newTesterCtx(t, 5*time.Second)
