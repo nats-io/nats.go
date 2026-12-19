@@ -75,7 +75,7 @@ func (je *DefaultEncoder) Decode(subject string, data []byte, vPtr any) error {
 		*arg = data
 		return nil
 	case *int:
-		n, err := strconv.ParseInt(sData, 10, 64)
+		n, err := strconv.ParseInt(sData, 10, 0)
 		if err != nil {
 			return err
 		}

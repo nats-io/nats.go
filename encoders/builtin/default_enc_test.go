@@ -15,6 +15,7 @@ package builtin
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"testing"
 )
@@ -43,5 +44,28 @@ func TestDefaultEncoderDecodeInt32Range(t *testing.T) {
 		if strconv.FormatInt(int64(got), 10) != input {
 			t.Fatalf("input=%s got=%d", input, got)
 		}
+	}
+}
+
+func TestDefaultEncoderDecodeIntRange(t *testing.T) {
+	de := &DefaultEncoder{}
+
+	// One past the platform int range, so this covers 32-bit builds too.
+	tooBig := strconv.FormatUint(uint64(math.MaxInt)+1, 10)
+	got := 42
+	err := de.Decode("test", []byte(tooBig), &got)
+	if !errors.Is(err, strconv.ErrRange) {
+		t.Fatalf("Decode(%q): got value=%d err=%v; want strconv.ErrRange", tooBig, got, err)
+	}
+	if got != 42 {
+		t.Fatalf("destination modified on error: %d", got)
+	}
+
+	maxInt := strconv.Itoa(math.MaxInt)
+	if err := de.Decode("test", []byte(maxInt), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got != math.MaxInt {
+		t.Fatalf("input=%s got=%d", maxInt, got)
 	}
 }
