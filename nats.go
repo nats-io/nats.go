@@ -7258,7 +7258,12 @@ func expandPath(p string) (string, error) {
 }
 
 func nkeyPairFromSeedFile(seedFile string) (nkeys.KeyPair, error) {
-	contents, err := os.ReadFile(seedFile)
+	path, err := expandPath(seedFile)
+	if err != nil {
+		return nil, fmt.Errorf("nats: %w", err)
+	}
+
+	contents, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("nats: %w", err)
 	}

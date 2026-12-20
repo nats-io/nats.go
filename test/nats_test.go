@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -243,6 +244,49 @@ func TestUserCredentialsChainedFile(t *testing.T) {
 			nc.Close()
 		}
 		t.Fatalf("Expected error about invalid creds file, got %q", err)
+	}
+}
+
+func TestUserCredentialsExpandPath(t *testing.T) {
+	c := newTester(t)
+	inst := c.CreateServer(t, false, trustServerOpts(t)...)
+	t.Cleanup(func() { inst.Destroy(t) })
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOMEDRIVE", "")
+	t.Setenv("HOMEPATH", "")
+	t.Setenv("NATS_TEST_CREDS_DIR", home)
+
+	files := map[string][]byte{
+		"user.creds": []byte(nstsChained),
+		"user.jwt":   []byte(nstsUJWT),
+		"user.nk":    tsUSeed,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(home, name), content, 0600); err != nil {
+			t.Fatalf("Error writing %s: %v", name, err)
+		}
+	}
+
+	clientURL := inst.Servers[0].URL
+	for _, test := range []struct {
+		name  string
+		files []string
+	}{
+		{"chained file with tilde", []string{"~/user.creds"}},
+		{"chained file with env var", []string{"$NATS_TEST_CREDS_DIR/user.creds"}},
+		{"two files with tilde", []string{"~/user.jwt", "~/user.nk"}},
+		{"two files with env var", []string{"${NATS_TEST_CREDS_DIR}/user.jwt", "${NATS_TEST_CREDS_DIR}/user.nk"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			nc, err := nats.Connect(clientURL, nats.UserCredentials(test.files[0], test.files[1:]...))
+			if err != nil {
+				t.Fatalf("Expected to connect, got %v", err)
+			}
+			nc.Close()
+		})
 	}
 }
 
