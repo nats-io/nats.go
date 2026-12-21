@@ -8860,6 +8860,49 @@ func TestPublishAsyncResetPendingOnReconnect(t *testing.T) {
 	})
 }
 
+func TestPublishAsyncResetPendingOnClose(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		// Leave the publish pending until the connection is closed.
+		_, err = js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}, NoAck: true})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		ack, err := js.PublishAsync("FOO.A", []byte("hello"))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if pending := js.PublishAsyncPending(); pending != 1 {
+			t.Fatalf("Expected one pending publish, got: %d", pending)
+		}
+
+		ackErr := ack.Err()
+		done := js.PublishAsyncComplete()
+		nc.Close()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Did not receive completion signal after closing the connection")
+		}
+		select {
+		case err := <-ackErr:
+			if !errors.Is(err, nats.ErrConnectionClosed) {
+				t.Fatalf("Expected error: %v; got: %v", nats.ErrConnectionClosed, err)
+			}
+		default:
+			t.Fatal("Expected the pending publish to fail")
+		}
+		if pending := js.PublishAsyncPending(); pending != 0 {
+			t.Fatalf("Expected no pending publishes, got: %d", pending)
+		}
+	})
+}
+
 func TestPublishAsyncAckTimeout(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		errs := make(chan error, 1)

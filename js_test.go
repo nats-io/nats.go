@@ -30,6 +30,7 @@ func TestJetStreamReconnectErrorCallback(t *testing.T) {
 		msg := &Msg{Subject: "events", Data: []byte("pending")}
 		called := make(chan struct{}, 1)
 		js := &js{
+			nc:           &Conn{},
 			opts:         &jsOpts{},
 			connStatusCh: make(chan Status),
 			pafs:         map[string]*pubAckFuture{"pending": {msg: msg}},
@@ -49,7 +50,7 @@ func TestJetStreamReconnectErrorCallback(t *testing.T) {
 			}
 			called <- struct{}{}
 		}
-		go js.resetPendingAcksOnReconnect(js.connStatusCh)
+		go js.watchPublisherConnection(js.connStatusCh)
 		defer func() {
 			close(js.connStatusCh)
 			synctest.Wait()
@@ -77,16 +78,18 @@ func TestJetStreamReconnectWatcherCleanup(t *testing.T) {
 				js := &js{nc: nc, opts: &jsOpts{}}
 				js.connStatusCh = nc.StatusChanged(RECONNECTING, CLOSED)
 				connStatusCh := js.connStatusCh
+				connStatusCh <- RECONNECTING
 
-				// Cleanup can finish before the reconnect watcher starts running.
+				// A buffered event can outlive the publisher that registered it.
 				js.CleanupPublisher()
 				if reuse {
 					js.connStatusCh = nc.StatusChanged(RECONNECTING, CLOSED)
+					js.pafs = map[string]*pubAckFuture{"pending": {}}
 					defer js.CleanupPublisher()
 				}
 				stopped := make(chan struct{})
 				go func() {
-					js.resetPendingAcksOnReconnect(connStatusCh)
+					js.watchPublisherConnection(connStatusCh)
 					close(stopped)
 				}()
 				synctest.Wait()
@@ -94,6 +97,9 @@ func TestJetStreamReconnectWatcherCleanup(t *testing.T) {
 				case <-stopped:
 				default:
 					t.Error("Reconnect watcher did not exit after publisher cleanup")
+				}
+				if reuse && js.PublishAsyncPending() != 1 {
+					t.Error("Old watcher cleared the new publisher's pending publish")
 				}
 			})
 		})

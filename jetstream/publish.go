@@ -448,7 +448,7 @@ func (js *jetStream) newAsyncReply() error {
 	}
 	if js.publisher.connStatusCh == nil {
 		js.publisher.connStatusCh = js.conn.StatusChanged(nats.RECONNECTING, nats.CLOSED)
-		go js.resetPendingAcksOnReconnect(js.publisher.connStatusCh)
+		go js.watchPublisherConnection(js.publisher.connStatusCh)
 	}
 	return nil
 }
@@ -570,19 +570,34 @@ func (js *jetStream) handleAsyncErrAndUnlock(paf *pubAckFuture, err error) {
 	}
 }
 
-func (js *jetStream) resetPendingAcksOnReconnect(connStatusCh <-chan nats.Status) {
+func (js *jetStream) watchPublisherConnection(connStatusCh chan nats.Status) {
 	for {
-		newStatus, ok := <-connStatusCh
-		if !ok || newStatus == nats.CLOSED {
+		// A CLOSED event may be missed if the listener was added after the
+		// connection closed or if its buffer was full.
+		status := nats.CLOSED
+		if !js.conn.IsClosed() {
+			var ok bool
+			status, ok = <-connStatusCh
+			if !ok {
+				return
+			}
+		}
+		err := nats.ErrDisconnected
+		if status == nats.CLOSED {
+			err = nats.ErrConnectionClosed
+		}
+
+		js.publisher.Lock()
+		if connStatusCh != js.publisher.connStatusCh {
+			js.publisher.Unlock()
 			return
 		}
-		js.publisher.Lock()
 		errCb := js.publisher.asyncPublisherOpts.aecb
 		var msgs []*nats.Msg
 		for id, paf := range js.publisher.acks {
-			paf.err = nats.ErrDisconnected
+			paf.err = err
 			if paf.errCh != nil {
-				paf.errCh <- paf.err
+				paf.errCh <- err
 			}
 			if errCb != nil {
 				msgs = append(msgs, paf.msg)
@@ -593,11 +608,19 @@ func (js *jetStream) resetPendingAcksOnReconnect(connStatusCh <-chan nats.Status
 		dch := js.publisher.doneCh
 		js.publisher.doneCh = nil
 		js.publisher.Unlock()
+		if status == nats.CLOSED {
+			// Keep the reference until CleanupPublisher so a subsequent publish
+			// cannot register another listener on the closed connection.
+			js.conn.RemoveStatusListener(connStatusCh)
+		}
 		for _, msg := range msgs {
-			errCb(js, msg, nats.ErrDisconnected)
+			errCb(js, msg, err)
 		}
 		if dch != nil {
 			close(dch)
+		}
+		if status == nats.CLOSED {
+			return
 		}
 	}
 }
@@ -736,8 +759,7 @@ func (js *jetStream) PublishAsyncPending() int {
 }
 
 // PublishAsyncComplete returns a channel that will be closed when all
-// outstanding asynchronously published messages are acknowledged by the
-// server.
+// outstanding asynchronous publishes have been acknowledged or failed.
 //
 // Callers blocked in PublishMsgAsync waiting for a free slot under
 // PublishAsyncMaxPending are not outstanding yet, so the channel may be
