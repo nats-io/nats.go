@@ -1098,17 +1098,6 @@ func (p *pullConsumer) FetchNoWait(batch int) (MessageBatch, error) {
 }
 
 func (p *pullConsumer) fetch(req *pullRequest) (MessageBatch, error) {
-	// A pull can advance the consumer even if the caller never sees the
-	// reply. Keep invalid batch errors synchronous and report cancellation
-	// through the batch just as we do for an in-flight fetch.
-	if req.ctx != nil && req.Batch > 0 {
-		if err := req.ctx.Err(); err != nil {
-			msgs := make(chan Msg)
-			close(msgs)
-			return &fetchResult{msgs: msgs, err: err, done: true}, nil
-		}
-	}
-
 	resultBufferSize := req.Batch
 	if req.MaxBytes > 0 {
 		// Each message has a non-empty subject, so the byte limit is also

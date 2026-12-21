@@ -583,24 +583,14 @@ func TestPullConsumerFetchAlreadyCanceled(t *testing.T) {
 		// A pull can advance the consumer even if cancellation wins the
 		// race with the reply. Check the sends instead of relying on timing.
 		before := nc.Stats().OutMsgs
-		for _, fetch := range []struct {
-			name string
-			fn   func(int, ...jetstream.FetchOpt) (jetstream.MessageBatch, error)
-			n    int
-		}{
-			{"Fetch", c.Fetch, 1},
-			{"FetchBytes", c.FetchBytes, 1024},
-		} {
-			batch, err := fetch.fn(fetch.n, opt)
-			if err != nil {
-				t.Fatalf("%s: %v", fetch.name, err)
-			}
-			if _, ok := <-batch.Messages(); ok || !errors.Is(batch.Error(), context.Canceled) {
-				t.Fatalf("%s: expected an empty canceled batch, got message=%t, error=%v", fetch.name, ok, batch.Error())
-			}
+		if batch, err := c.Fetch(1, opt); batch != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("Fetch: expected nil batch and context.Canceled, got %T, %v", batch, err)
 		}
-		if _, err := c.Next(opt); !errors.Is(err, context.Canceled) {
-			t.Fatalf("Next: expected context.Canceled, got %v", err)
+		if batch, err := c.FetchBytes(1024, opt); batch != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("FetchBytes: expected nil batch and context.Canceled, got %T, %v", batch, err)
+		}
+		if msg, err := c.Next(opt); msg != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("Next: expected nil message and context.Canceled, got %T, %v", msg, err)
 		}
 		if sent := nc.Stats().OutMsgs - before; sent != 0 {
 			t.Fatalf("Already canceled fetches sent %d requests", sent)
