@@ -595,6 +595,7 @@ func (js *jetStream) watchPublisherConnection(connStatusCh chan nats.Status) {
 		if closed {
 			err = nats.ErrConnectionClosed
 		}
+		suppressCallback := closed && js.conn.CloseCallbacksSuppressed()
 
 		js.publisher.Lock()
 		if connStatusCh != js.publisher.connStatusCh {
@@ -608,7 +609,7 @@ func (js *jetStream) watchPublisherConnection(connStatusCh chan nats.Status) {
 			if paf.errCh != nil {
 				paf.errCh <- err
 			}
-			if errCb != nil {
+			if errCb != nil && !suppressCallback {
 				callbacks = append(callbacks, paf)
 			}
 			delete(js.publisher.acks, id)

@@ -770,6 +770,7 @@ func (js *js) watchPublisherConnection(connStatusCh chan Status) {
 		if closed {
 			err = ErrConnectionClosed
 		}
+		suppressCallback := closed && js.nc.CloseCallbacksSuppressed()
 
 		js.mu.Lock()
 		if connStatusCh != js.connStatusCh {
@@ -783,7 +784,7 @@ func (js *js) watchPublisherConnection(connStatusCh chan Status) {
 			if paf.errCh != nil {
 				paf.errCh <- err
 			}
-			if errCb != nil {
+			if errCb != nil && !suppressCallback {
 				callbacks = append(callbacks, paf)
 			}
 			delete(js.pafs, id)

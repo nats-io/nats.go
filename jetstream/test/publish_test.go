@@ -1643,41 +1643,70 @@ func TestPublishAsyncResetPendingOnReconnect(t *testing.T) {
 }
 
 func TestPublishAsyncResetPendingOnClose(t *testing.T) {
-	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+	withJSServerInstance(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream, inst *testservice.Instance) {
 		ctx := newTesterCtx(t, 5*time.Second)
-		// Leave the publish pending until the connection is closed.
+		// Leave publishes pending until each connection is closed.
 		_, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}, NoAck: true})
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
+		expectOk(t, err)
+		for _, tc := range []struct {
+			name          string
+			opts          []nats.Option
+			wantCallbacks int
+			serverClose   bool
+		}{
+			{name: "callbacks enabled", wantCallbacks: 1},
+			{name: "callbacks disabled", opts: []nats.Option{nats.NoCallbacksAfterClientClose()}},
+			{
+				name:          "server shutdown with callbacks disabled on client close",
+				opts:          []nats.Option{nats.NoCallbacksAfterClientClose(), nats.NoReconnect()},
+				wantCallbacks: 1,
+				serverClose:   true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				nc := dialInstance(t, inst, tc.opts...)
+				callbacks := make(chan error, 2)
+				js, err := jetstream.New(nc, jetstream.WithPublishAsyncErrHandler(func(_ jetstream.JetStream, _ *nats.Msg, err error) {
+					callbacks <- err
+				}))
+				expectOk(t, err)
 
-		ack, err := js.PublishAsync("FOO.A", []byte("hello"))
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-		if pending := js.PublishAsyncPending(); pending != 1 {
-			t.Fatalf("Expected one pending publish, got: %d", pending)
-		}
+				ack, err := js.PublishAsync("FOO.A", []byte("hello"))
+				expectOk(t, err)
+				if pending := js.PublishAsyncPending(); pending != 1 {
+					t.Fatalf("Expected one pending publish, got: %d", pending)
+				}
 
-		ackErr := ack.Err()
-		done := js.PublishAsyncComplete()
-		nc.Close()
+				ackErr := ack.Err()
+				done := js.PublishAsyncComplete()
+				if tc.serverClose {
+					expectOk(t, nc.FlushTimeout(time.Second))
+					inst.StopServer(t, inst.Servers[0])
+				} else {
+					nc.Close()
+				}
 
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			t.Fatal("Did not receive completion signal after closing the connection")
-		}
-		select {
-		case err := <-ackErr:
-			if !errors.Is(err, nats.ErrConnectionClosed) {
-				t.Fatalf("Expected error: %v; got: %v", nats.ErrConnectionClosed, err)
-			}
-		default:
-			t.Fatal("Expected the pending publish to fail")
-		}
-		if pending := js.PublishAsyncPending(); pending != 0 {
-			t.Fatalf("Expected no pending publishes, got: %d", pending)
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("Did not receive completion signal after closing the connection")
+				}
+				select {
+				case err := <-ackErr:
+					expectErr(t, err, nats.ErrConnectionClosed)
+				default:
+					t.Fatal("Expected the pending publish to fail")
+				}
+				if pending := js.PublishAsyncPending(); pending != 0 {
+					t.Fatalf("Expected no pending publishes, got: %d", pending)
+				}
+				if got := len(callbacks); got != tc.wantCallbacks {
+					t.Fatalf("Expected %d error callbacks, got %d", tc.wantCallbacks, got)
+				}
+				if tc.wantCallbacks > 0 {
+					expectErr(t, <-callbacks, nats.ErrConnectionClosed)
+				}
+			})
 		}
 	})
 }
