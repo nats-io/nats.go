@@ -1409,24 +1409,41 @@ func (obs *obs) List(ctx context.Context, opts ...ListObjectsOpt) ([]*ObjectInfo
 	}
 	defer watcher.Stop()
 
+	objs, err := collectObjects(ctx, watcher.Updates())
+	if err != nil {
+		return nil, err
+	}
+	if len(objs) == 0 {
+		return nil, ErrNoObjectsFound
+	}
+	return objs, nil
+}
+
+// collectObjects reads the initial objects from a watcher channel until the
+// end-of-initial-values marker.
+//
+// A closed channel is not that marker: the watcher closes its channel when the
+// subscription goes away, and a receive from a closed channel also yields nil.
+// Reporting the difference keeps a truncated listing from looking complete.
+func collectObjects(ctx context.Context, updates <-chan *ObjectInfo) ([]*ObjectInfo, error) {
 	var objs []*ObjectInfo
-	updates := watcher.Updates()
-Updates:
 	for {
 		select {
-		case entry := <-updates:
+		case entry, ok := <-updates:
+			if !ok {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, ErrObjectWatcherClosed
+			}
 			if entry == nil {
-				break Updates
+				return objs, nil
 			}
 			objs = append(objs, entry)
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
-	if len(objs) == 0 {
-		return nil, ErrNoObjectsFound
-	}
-	return objs, nil
 }
 
 // ObjectBucketStatus  represents status of a Bucket, implements ObjectStoreStatus

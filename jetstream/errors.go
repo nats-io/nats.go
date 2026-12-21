@@ -448,6 +448,10 @@ var (
 	// still active.
 	ErrKeyWatcherClosed JetStreamError = &jsError{message: "key watcher closed before snapshot completed"}
 
+	// ErrObjectWatcherClosed is returned when the watcher closes before List
+	// receives all initial objects and the context is still active.
+	ErrObjectWatcherClosed JetStreamError = &jsError{message: "object watcher closed before listing completed"}
+
 	// ErrTTLOnDeleteNotSupported is returned when attempting to set a TTL
 	// on a delete operation.
 	ErrTTLOnDeleteNotSupported JetStreamError = &jsError{message: "TTL is not supported on delete"}
