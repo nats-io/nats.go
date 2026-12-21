@@ -668,6 +668,9 @@ type pubAckFuture struct {
 	retryWait  time.Duration
 	reply      string
 	timeout    *time.Timer
+
+	initialPublish sync.WaitGroup
+	published      bool
 }
 
 func (paf *pubAckFuture) Ok() <-chan *PubAck {
@@ -762,8 +765,9 @@ func (js *js) watchPublisherConnection(connStatusCh chan Status) {
 				return
 			}
 		}
+		closed := status == CLOSED
 		err := ErrDisconnected
-		if status == CLOSED {
+		if closed {
 			err = ErrConnectionClosed
 		}
 
@@ -773,36 +777,43 @@ func (js *js) watchPublisherConnection(connStatusCh chan Status) {
 			return
 		}
 		errCb := js.opts.aecb
-		var msgs []*Msg
+		var callbacks []*pubAckFuture
 		for id, paf := range js.pafs {
 			paf.err = err
 			if paf.errCh != nil {
 				paf.errCh <- err
 			}
 			if errCb != nil {
-				msgs = append(msgs, paf.msg)
+				callbacks = append(callbacks, paf)
 			}
 			delete(js.pafs, id)
 		}
 		dch := js.dch
 		js.dch = nil
-		if status == CLOSED && js.stc != nil {
+		if closed && js.stc != nil {
 			close(js.stc)
 			js.stc = nil
 		}
 		js.mu.Unlock()
-		if status == CLOSED {
+		if closed {
 			// Keep the reference until CleanupPublisher so a subsequent publish
 			// cannot register another listener on the closed connection.
 			js.nc.RemoveStatusListener(connStatusCh)
 		}
-		for _, msg := range msgs {
-			errCb(js, msg, err)
+		for _, paf := range callbacks {
+			if closed {
+				// First sends rejected by the connection report a synchronous error.
+				paf.initialPublish.Wait()
+				if !paf.published {
+					continue
+				}
+			}
+			errCb(js, paf.msg, err)
 		}
 		if dch != nil {
 			close(dch)
 		}
-		if status == CLOSED {
+		if closed {
 			return
 		}
 	}
@@ -1132,6 +1143,8 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 
 		id = reply[js.replyPrefixLen:]
 		paf = &pubAckFuture{msg: m, st: time.Now(), maxRetries: o.rnum, retryWait: o.rwait, reply: reply}
+		paf.initialPublish.Add(1)
+		defer paf.initialPublish.Done()
 		if stallCh := js.registerPAF(id, paf); stallCh != nil {
 			if js.nc.IsClosed() {
 				js.clearPAF(id)
@@ -1205,6 +1218,9 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 			js.clearPAF(id)
 		}
 		return nil, err
+	}
+	if o.pafRetry == nil {
+		paf.published = true
 	}
 
 	return paf, nil

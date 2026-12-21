@@ -8903,6 +8903,63 @@ func TestPublishAsyncResetPendingOnClose(t *testing.T) {
 	})
 }
 
+func TestPublishAsyncStalledOnClose(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		type failure struct {
+			message string
+			err     error
+		}
+		callbacks := make(chan failure, 2)
+		js, err := nc.JetStream(nats.PublishAsyncMaxPending(1),
+			nats.PublishAsyncErrHandler(func(_ nats.JetStream, m *nats.Msg, err error) {
+				callbacks <- failure{message: string(m.Data), err: err}
+			}))
+		expectOk(t, err)
+		_, err = js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}, NoAck: true})
+		expectOk(t, err)
+		_, err = js.PublishAsync("FOO.A", []byte("sent"))
+		expectOk(t, err)
+		expectOk(t, nc.FlushTimeout(time.Second))
+
+		stalled := make(chan error, 1)
+		go func() {
+			ack, err := js.PublishAsync("FOO.A", []byte("stalled"), nats.StallWait(10*time.Second))
+			if ack != nil {
+				err = fmt.Errorf("unexpected future for a stalled publish: %v", err)
+			}
+			stalled <- err
+		}()
+		checkFor(t, time.Second, time.Millisecond, func() error {
+			if pending := js.PublishAsyncPending(); pending != 2 {
+				return fmt.Errorf("expected one sent and one stalled publish, got %d pending", pending)
+			}
+			return nil
+		})
+		done := js.PublishAsyncComplete()
+		nc.Close()
+
+		select {
+		case err := <-stalled:
+			expectErr(t, err, nats.ErrConnectionClosed)
+		case <-time.After(time.Second):
+			t.Fatal("Stalled publish did not return after closing the connection")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Did not receive completion signal after closing the connection")
+		}
+		if got := len(callbacks); got != 1 {
+			t.Fatalf("Expected only the sent publish to trigger an error callback, got %d callbacks", got)
+		}
+		failed := <-callbacks
+		if failed.message != "sent" {
+			t.Fatalf("Expected error callback for the sent publish, got %q", failed.message)
+		}
+		expectErr(t, failed.err, nats.ErrConnectionClosed)
+	})
+}
+
 func TestPublishAsyncAckTimeout(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		errs := make(chan error, 1)

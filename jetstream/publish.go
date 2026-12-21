@@ -94,6 +94,9 @@ type (
 		doneCh     chan *PubAck
 		reply      string
 		timeout    *time.Timer
+
+		initialPublish sync.WaitGroup
+		published      bool
 	}
 
 	jetStreamClient struct {
@@ -355,6 +358,8 @@ func (js *jetStream) publishMsgAsync(m *nats.Msg, retryWait time.Duration, retry
 			return nil, fmt.Errorf("nats: error creating async reply handler: %s", err)
 		}
 		paf = &pubAckFuture{msg: m, jsClient: js.publisher, maxRetries: retryAttempts, retryWait: retryWait}
+		paf.initialPublish.Add(1)
+		defer paf.initialPublish.Done()
 		var err error
 		reply, err = js.registerPAF(paf, stallWait)
 		if err != nil {
@@ -414,6 +419,9 @@ func (js *jetStream) publishMsgAsync(m *nats.Msg, retryWait time.Duration, retry
 			js.clearPAF(id)
 		}
 		return nil, err
+	}
+	if pafRetry == nil {
+		paf.published = true
 	}
 
 	return paf, nil
@@ -582,8 +590,9 @@ func (js *jetStream) watchPublisherConnection(connStatusCh chan nats.Status) {
 				return
 			}
 		}
+		closed := status == nats.CLOSED
 		err := nats.ErrDisconnected
-		if status == nats.CLOSED {
+		if closed {
 			err = nats.ErrConnectionClosed
 		}
 
@@ -593,14 +602,14 @@ func (js *jetStream) watchPublisherConnection(connStatusCh chan nats.Status) {
 			return
 		}
 		errCb := js.publisher.asyncPublisherOpts.aecb
-		var msgs []*nats.Msg
+		var callbacks []*pubAckFuture
 		for id, paf := range js.publisher.acks {
 			paf.err = err
 			if paf.errCh != nil {
 				paf.errCh <- err
 			}
 			if errCb != nil {
-				msgs = append(msgs, paf.msg)
+				callbacks = append(callbacks, paf)
 			}
 			delete(js.publisher.acks, id)
 		}
@@ -608,18 +617,25 @@ func (js *jetStream) watchPublisherConnection(connStatusCh chan nats.Status) {
 		dch := js.publisher.doneCh
 		js.publisher.doneCh = nil
 		js.publisher.Unlock()
-		if status == nats.CLOSED {
+		if closed {
 			// Keep the reference until CleanupPublisher so a subsequent publish
 			// cannot register another listener on the closed connection.
 			js.conn.RemoveStatusListener(connStatusCh)
 		}
-		for _, msg := range msgs {
-			errCb(js, msg, err)
+		for _, paf := range callbacks {
+			if closed {
+				// First sends rejected by the connection report a synchronous error.
+				paf.initialPublish.Wait()
+				if !paf.published {
+					continue
+				}
+			}
+			errCb(js, paf.msg, err)
 		}
 		if dch != nil {
 			close(dch)
 		}
-		if status == nats.CLOSED {
+		if closed {
 			return
 		}
 	}
