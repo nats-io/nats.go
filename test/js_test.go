@@ -8860,6 +8860,133 @@ func TestPublishAsyncResetPendingOnReconnect(t *testing.T) {
 	})
 }
 
+func TestPublishAsyncResetPendingOnClose(t *testing.T) {
+	withJSServerInstance(t, func(t *testing.T, nc *nats.Conn, inst *testservice.Instance) {
+		js, err := nc.JetStream()
+		expectOk(t, err)
+		// Leave publishes pending until each connection is closed.
+		_, err = js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}, NoAck: true})
+		expectOk(t, err)
+		for _, tc := range []struct {
+			name          string
+			opts          []nats.Option
+			wantCallbacks int
+			serverClose   bool
+		}{
+			{name: "callbacks enabled", wantCallbacks: 1},
+			{name: "callbacks disabled", opts: []nats.Option{nats.NoCallbacksAfterClientClose()}},
+			{
+				name:          "server shutdown with callbacks disabled on client close",
+				opts:          []nats.Option{nats.NoCallbacksAfterClientClose(), nats.NoReconnect()},
+				wantCallbacks: 1,
+				serverClose:   true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				nc := dialInstance(t, inst, tc.opts...)
+				callbacks := make(chan error, 2)
+				js, err := nc.JetStream(nats.PublishAsyncErrHandler(func(_ nats.JetStream, _ *nats.Msg, err error) {
+					callbacks <- err
+				}))
+				expectOk(t, err)
+
+				ack, err := js.PublishAsync("FOO.A", []byte("hello"))
+				expectOk(t, err)
+				if pending := js.PublishAsyncPending(); pending != 1 {
+					t.Fatalf("Expected one pending publish, got: %d", pending)
+				}
+
+				ackErr := ack.Err()
+				done := js.PublishAsyncComplete()
+				if tc.serverClose {
+					expectOk(t, nc.FlushTimeout(time.Second))
+					inst.StopServer(t, inst.Servers[0])
+				} else {
+					nc.Close()
+				}
+
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("Did not receive completion signal after closing the connection")
+				}
+				select {
+				case err := <-ackErr:
+					expectErr(t, err, nats.ErrConnectionClosed)
+				default:
+					t.Fatal("Expected the pending publish to fail")
+				}
+				if pending := js.PublishAsyncPending(); pending != 0 {
+					t.Fatalf("Expected no pending publishes, got: %d", pending)
+				}
+				if got := len(callbacks); got != tc.wantCallbacks {
+					t.Fatalf("Expected %d error callbacks, got %d", tc.wantCallbacks, got)
+				}
+				if tc.wantCallbacks > 0 {
+					expectErr(t, <-callbacks, nats.ErrConnectionClosed)
+				}
+			})
+		}
+	})
+}
+
+func TestPublishAsyncStalledOnClose(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		type failure struct {
+			message string
+			err     error
+		}
+		callbacks := make(chan failure, 2)
+		js, err := nc.JetStream(nats.PublishAsyncMaxPending(1),
+			nats.PublishAsyncErrHandler(func(_ nats.JetStream, m *nats.Msg, err error) {
+				callbacks <- failure{message: string(m.Data), err: err}
+			}))
+		expectOk(t, err)
+		_, err = js.AddStream(&nats.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}, NoAck: true})
+		expectOk(t, err)
+		_, err = js.PublishAsync("FOO.A", []byte("sent"))
+		expectOk(t, err)
+		expectOk(t, nc.FlushTimeout(time.Second))
+
+		stalled := make(chan error, 1)
+		go func() {
+			ack, err := js.PublishAsync("FOO.A", []byte("stalled"), nats.StallWait(10*time.Second))
+			if ack != nil {
+				err = fmt.Errorf("unexpected future for a stalled publish: %v", err)
+			}
+			stalled <- err
+		}()
+		checkFor(t, time.Second, time.Millisecond, func() error {
+			if pending := js.PublishAsyncPending(); pending != 2 {
+				return fmt.Errorf("expected one sent and one stalled publish, got %d pending", pending)
+			}
+			return nil
+		})
+		done := js.PublishAsyncComplete()
+		nc.Close()
+
+		select {
+		case err := <-stalled:
+			expectErr(t, err, nats.ErrConnectionClosed)
+		case <-time.After(time.Second):
+			t.Fatal("Stalled publish did not return after closing the connection")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Did not receive completion signal after closing the connection")
+		}
+		if got := len(callbacks); got != 1 {
+			t.Fatalf("Expected only the sent publish to trigger an error callback, got %d callbacks", got)
+		}
+		failed := <-callbacks
+		if failed.message != "sent" {
+			t.Fatalf("Expected error callback for the sent publish, got %q", failed.message)
+		}
+		expectErr(t, failed.err, nats.ErrConnectionClosed)
+	})
+}
+
 func TestPublishAsyncAckTimeout(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		errs := make(chan error, 1)

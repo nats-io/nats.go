@@ -27,7 +27,7 @@ func TestJetStreamReconnectErrorCallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		msg := &nats.Msg{Subject: "events", Data: []byte("pending")}
 		called := make(chan struct{}, 1)
-		js := &jetStream{publisher: &jetStreamClient{}}
+		js := &jetStream{conn: &nats.Conn{}, publisher: &jetStreamClient{}}
 		js.publisher.connStatusCh = make(chan nats.Status)
 		js.publisher.acks = map[string]*pubAckFuture{"pending": {msg: msg}}
 		done := js.PublishAsyncComplete()
@@ -45,7 +45,7 @@ func TestJetStreamReconnectErrorCallback(t *testing.T) {
 			}
 			called <- struct{}{}
 		}
-		go js.resetPendingAcksOnReconnect(js.publisher.connStatusCh)
+		go js.watchPublisherConnection(js.publisher.connStatusCh)
 		defer func() {
 			close(js.publisher.connStatusCh)
 			synctest.Wait()
@@ -65,6 +65,50 @@ func TestJetStreamReconnectErrorCallback(t *testing.T) {
 	})
 }
 
+func TestJetStreamCloseWaitsForPublishResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nc := &nats.Conn{}
+		connStatusCh := nc.StatusChanged(nats.CLOSED)
+		accepted := &pubAckFuture{msg: &nats.Msg{Subject: "accepted"}}
+		rejected := &pubAckFuture{msg: &nats.Msg{Subject: "rejected"}}
+		accepted.initialPublish.Add(1)
+		rejected.initialPublish.Add(1)
+		js := &jetStream{conn: nc, publisher: &jetStreamClient{}}
+		js.publisher.connStatusCh = connStatusCh
+		js.publisher.acks = map[string]*pubAckFuture{"accepted": accepted, "rejected": rejected}
+		callbacks := make(chan string, 2)
+		js.publisher.aecb = func(_ JetStream, msg *nats.Msg, err error) {
+			if !errors.Is(err, nats.ErrConnectionClosed) {
+				t.Errorf("Unexpected callback error: %v", err)
+			}
+			callbacks <- msg.Subject
+		}
+		done := js.PublishAsyncComplete()
+		go js.watchPublisherConnection(connStatusCh)
+		connStatusCh <- nats.CLOSED
+		synctest.Wait()
+
+		select {
+		case <-callbacks:
+			t.Error("Error callback ran before the publish result was available")
+		default:
+		}
+		accepted.published = true
+		accepted.initialPublish.Done()
+		rejected.initialPublish.Done()
+		synctest.Wait()
+
+		if len(callbacks) != 1 || <-callbacks != "accepted" {
+			t.Error("Expected one error callback for the accepted publish")
+		}
+		select {
+		case <-done:
+		default:
+			t.Error("PublishAsyncComplete was not closed after the callback")
+		}
+	})
+}
+
 func TestJetStreamReconnectWatcherCleanup(t *testing.T) {
 	for _, reuse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reuse=%v", reuse), func(t *testing.T) {
@@ -73,16 +117,18 @@ func TestJetStreamReconnectWatcherCleanup(t *testing.T) {
 				js := &jetStream{conn: nc, publisher: &jetStreamClient{}}
 				js.publisher.connStatusCh = nc.StatusChanged(nats.RECONNECTING, nats.CLOSED)
 				connStatusCh := js.publisher.connStatusCh
+				connStatusCh <- nats.RECONNECTING
 
-				// Cleanup can finish before the reconnect watcher starts running.
+				// A buffered event can outlive the publisher that registered it.
 				js.CleanupPublisher()
 				if reuse {
 					js.publisher.connStatusCh = nc.StatusChanged(nats.RECONNECTING, nats.CLOSED)
+					js.publisher.acks = map[string]*pubAckFuture{"pending": {}}
 					defer js.CleanupPublisher()
 				}
 				stopped := make(chan struct{})
 				go func() {
-					js.resetPendingAcksOnReconnect(connStatusCh)
+					js.watchPublisherConnection(connStatusCh)
 					close(stopped)
 				}()
 				synctest.Wait()
@@ -90,6 +136,9 @@ func TestJetStreamReconnectWatcherCleanup(t *testing.T) {
 				case <-stopped:
 				default:
 					t.Error("Reconnect watcher did not exit after publisher cleanup")
+				}
+				if reuse && js.PublishAsyncPending() != 1 {
+					t.Error("Old watcher cleared the new publisher's pending publish")
 				}
 			})
 		})

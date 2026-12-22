@@ -705,6 +705,8 @@ type Conn struct {
 	// tlsReason says what made the client ask for TLS.
 	tlsReason string
 
+	closeCallbacksSuppressed bool
+
 	// New style response handler
 	respSub       string               // The wildcard subject
 	respSubPrefix string               // the wildcard prefix including trailing .
@@ -6501,6 +6503,7 @@ func (nc *Conn) close(status Status, doCBs bool, err error) {
 		nc.mu.Unlock()
 		return
 	}
+	nc.closeCallbacksSuppressed = status == CLOSED && !doCBs
 	nc.status = CLOSED
 
 	// Kick the Go routines so they fall out.
@@ -6616,6 +6619,14 @@ func (nc *Conn) IsClosed() bool {
 	nc.mu.RLock()
 	defer nc.mu.RUnlock()
 	return nc.isClosed()
+}
+
+// CloseCallbacksSuppressed reports whether the connection was closed with
+// callbacks disabled by NoCallbacksAfterClientClose.
+func (nc *Conn) CloseCallbacksSuppressed() bool {
+	nc.mu.RLock()
+	defer nc.mu.RUnlock()
+	return nc.closeCallbacksSuppressed
 }
 
 // IsReconnecting tests if a Conn is reconnecting.

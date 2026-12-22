@@ -55,7 +55,8 @@ type JetStream interface {
 	// PublishAsyncPending returns the number of async publishes outstanding for this context.
 	PublishAsyncPending() int
 
-	// PublishAsyncComplete returns a channel that will be closed when all outstanding messages are ack'd.
+	// PublishAsyncComplete returns a channel that will be closed when all
+	// outstanding asynchronous publishes have been acknowledged or failed.
 	PublishAsyncComplete() <-chan struct{}
 
 	// CleanupPublisher will cleanup the publishing side of JetStreamContext.
@@ -667,6 +668,9 @@ type pubAckFuture struct {
 	retryWait  time.Duration
 	reply      string
 	timeout    *time.Timer
+
+	initialPublish sync.WaitGroup
+	published      bool
 }
 
 func (paf *pubAckFuture) Ok() <-chan *PubAck {
@@ -727,7 +731,7 @@ func (js *js) newAsyncReply() string {
 	}
 	if js.connStatusCh == nil {
 		js.connStatusCh = js.nc.StatusChanged(RECONNECTING, CLOSED)
-		go js.resetPendingAcksOnReconnect(js.connStatusCh)
+		go js.watchPublisherConnection(js.connStatusCh)
 	}
 	var sb strings.Builder
 	sb.Grow(len(js.rpre) + aReplyTokensize)
@@ -749,33 +753,69 @@ func (js *js) newAsyncReply() string {
 	return sb.String()
 }
 
-func (js *js) resetPendingAcksOnReconnect(connStatusCh <-chan Status) {
+func (js *js) watchPublisherConnection(connStatusCh chan Status) {
 	for {
-		newStatus, ok := <-connStatusCh
-		if !ok || newStatus == CLOSED {
+		// A CLOSED event may be missed if the listener was added after the
+		// connection closed or if its buffer was full.
+		status := CLOSED
+		if !js.nc.IsClosed() {
+			var ok bool
+			status, ok = <-connStatusCh
+			if !ok {
+				return
+			}
+		}
+		closed := status == CLOSED
+		err := ErrDisconnected
+		if closed {
+			err = ErrConnectionClosed
+		}
+		suppressCallback := closed && js.nc.CloseCallbacksSuppressed()
+
+		js.mu.Lock()
+		if connStatusCh != js.connStatusCh {
+			js.mu.Unlock()
 			return
 		}
-		js.mu.Lock()
 		errCb := js.opts.aecb
-		var msgs []*Msg
+		var callbacks []*pubAckFuture
 		for id, paf := range js.pafs {
-			paf.err = ErrDisconnected
+			paf.err = err
 			if paf.errCh != nil {
-				paf.errCh <- paf.err
+				paf.errCh <- err
 			}
-			if errCb != nil {
-				msgs = append(msgs, paf.msg)
+			if errCb != nil && !suppressCallback {
+				callbacks = append(callbacks, paf)
 			}
 			delete(js.pafs, id)
 		}
 		dch := js.dch
 		js.dch = nil
+		if closed && js.stc != nil {
+			close(js.stc)
+			js.stc = nil
+		}
 		js.mu.Unlock()
-		for _, msg := range msgs {
-			errCb(js, msg, ErrDisconnected)
+		if closed {
+			// Keep the reference until CleanupPublisher so a subsequent publish
+			// cannot register another listener on the closed connection.
+			js.nc.RemoveStatusListener(connStatusCh)
+		}
+		for _, paf := range callbacks {
+			if closed {
+				// First sends rejected by the connection report a synchronous error.
+				paf.initialPublish.Wait()
+				if !paf.published {
+					continue
+				}
+			}
+			errCb(js, paf.msg, err)
 		}
 		if dch != nil {
 			close(dch)
+		}
+		if closed {
+			return
 		}
 	}
 }
@@ -825,18 +865,23 @@ func (js *js) cleanupReplySub() {
 	js.mu.Unlock()
 }
 
-// registerPAF will register for a PubAckFuture.
-func (js *js) registerPAF(id string, paf *pubAckFuture) (int, int) {
+// registerPAF registers a PubAckFuture and returns a channel to wait on if
+// the publisher is over its pending limit.
+func (js *js) registerPAF(id string, paf *pubAckFuture) <-chan struct{} {
 	js.mu.Lock()
+	defer js.mu.Unlock()
 	if js.pafs == nil {
 		js.pafs = make(map[string]*pubAckFuture)
 	}
 	paf.js = js
 	js.pafs[id] = paf
-	np := len(js.pafs)
-	maxpa := js.opts.maxpa
-	js.mu.Unlock()
-	return np, maxpa
+	if js.opts.maxpa <= 0 || len(js.pafs) <= js.opts.maxpa {
+		return nil
+	}
+	if js.stc == nil {
+		js.stc = make(chan struct{})
+	}
+	return js.stc
 }
 
 // Lock should be held.
@@ -873,16 +918,6 @@ func (js *js) PublishAsyncPending() int {
 	js.mu.RLock()
 	defer js.mu.RUnlock()
 	return len(js.pafs)
-}
-
-func (js *js) asyncStall() <-chan struct{} {
-	js.mu.Lock()
-	if js.stc == nil {
-		js.stc = make(chan struct{})
-	}
-	stc := js.stc
-	js.mu.Unlock()
-	return stc
 }
 
 // Handle an async reply from PublishAsync.
@@ -1109,11 +1144,15 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 
 		id = reply[js.replyPrefixLen:]
 		paf = &pubAckFuture{msg: m, st: time.Now(), maxRetries: o.rnum, retryWait: o.rwait, reply: reply}
-		numPending, maxPending := js.registerPAF(id, paf)
-
-		if maxPending > 0 && numPending > maxPending {
+		paf.initialPublish.Add(1)
+		defer paf.initialPublish.Done()
+		if stallCh := js.registerPAF(id, paf); stallCh != nil {
+			if js.nc.IsClosed() {
+				js.clearPAF(id)
+				return nil, ErrConnectionClosed
+			}
 			select {
-			case <-js.asyncStall():
+			case <-stallCh:
 			case <-time.After(stallWait):
 				js.clearPAF(id)
 				return nil, ErrTooManyStalledMsgs
@@ -1181,11 +1220,15 @@ func (js *js) PublishMsgAsync(m *Msg, opts ...PubOpt) (PubAckFuture, error) {
 		}
 		return nil, err
 	}
+	if o.pafRetry == nil {
+		paf.published = true
+	}
 
 	return paf, nil
 }
 
-// PublishAsyncComplete returns a channel that will be closed when all outstanding messages have been ack'd.
+// PublishAsyncComplete returns a channel that will be closed when all
+// outstanding asynchronous publishes have been acknowledged or failed.
 func (js *js) PublishAsyncComplete() <-chan struct{} {
 	js.mu.Lock()
 	defer js.mu.Unlock()

@@ -94,6 +94,9 @@ type (
 		doneCh     chan *PubAck
 		reply      string
 		timeout    *time.Timer
+
+		initialPublish sync.WaitGroup
+		published      bool
 	}
 
 	jetStreamClient struct {
@@ -355,6 +358,8 @@ func (js *jetStream) publishMsgAsync(m *nats.Msg, retryWait time.Duration, retry
 			return nil, fmt.Errorf("nats: error creating async reply handler: %s", err)
 		}
 		paf = &pubAckFuture{msg: m, jsClient: js.publisher, maxRetries: retryAttempts, retryWait: retryWait}
+		paf.initialPublish.Add(1)
+		defer paf.initialPublish.Done()
 		var err error
 		reply, err = js.registerPAF(paf, stallWait)
 		if err != nil {
@@ -415,6 +420,9 @@ func (js *jetStream) publishMsgAsync(m *nats.Msg, retryWait time.Duration, retry
 		}
 		return nil, err
 	}
+	if pafRetry == nil {
+		paf.published = true
+	}
 
 	return paf, nil
 }
@@ -448,7 +456,7 @@ func (js *jetStream) newAsyncReply() error {
 	}
 	if js.publisher.connStatusCh == nil {
 		js.publisher.connStatusCh = js.conn.StatusChanged(nats.RECONNECTING, nats.CLOSED)
-		go js.resetPendingAcksOnReconnect(js.publisher.connStatusCh)
+		go js.watchPublisherConnection(js.publisher.connStatusCh)
 	}
 	return nil
 }
@@ -570,22 +578,39 @@ func (js *jetStream) handleAsyncErrAndUnlock(paf *pubAckFuture, err error) {
 	}
 }
 
-func (js *jetStream) resetPendingAcksOnReconnect(connStatusCh <-chan nats.Status) {
+func (js *jetStream) watchPublisherConnection(connStatusCh chan nats.Status) {
 	for {
-		newStatus, ok := <-connStatusCh
-		if !ok || newStatus == nats.CLOSED {
+		// A CLOSED event may be missed if the listener was added after the
+		// connection closed or if its buffer was full.
+		status := nats.CLOSED
+		if !js.conn.IsClosed() {
+			var ok bool
+			status, ok = <-connStatusCh
+			if !ok {
+				return
+			}
+		}
+		closed := status == nats.CLOSED
+		err := nats.ErrDisconnected
+		if closed {
+			err = nats.ErrConnectionClosed
+		}
+		suppressCallback := closed && js.conn.CloseCallbacksSuppressed()
+
+		js.publisher.Lock()
+		if connStatusCh != js.publisher.connStatusCh {
+			js.publisher.Unlock()
 			return
 		}
-		js.publisher.Lock()
 		errCb := js.publisher.asyncPublisherOpts.aecb
-		var msgs []*nats.Msg
+		var callbacks []*pubAckFuture
 		for id, paf := range js.publisher.acks {
-			paf.err = nats.ErrDisconnected
+			paf.err = err
 			if paf.errCh != nil {
-				paf.errCh <- paf.err
+				paf.errCh <- err
 			}
-			if errCb != nil {
-				msgs = append(msgs, paf.msg)
+			if errCb != nil && !suppressCallback {
+				callbacks = append(callbacks, paf)
 			}
 			delete(js.publisher.acks, id)
 		}
@@ -593,11 +618,26 @@ func (js *jetStream) resetPendingAcksOnReconnect(connStatusCh <-chan nats.Status
 		dch := js.publisher.doneCh
 		js.publisher.doneCh = nil
 		js.publisher.Unlock()
-		for _, msg := range msgs {
-			errCb(js, msg, nats.ErrDisconnected)
+		if closed {
+			// Keep the reference until CleanupPublisher so a subsequent publish
+			// cannot register another listener on the closed connection.
+			js.conn.RemoveStatusListener(connStatusCh)
+		}
+		for _, paf := range callbacks {
+			if closed {
+				// First sends rejected by the connection report a synchronous error.
+				paf.initialPublish.Wait()
+				if !paf.published {
+					continue
+				}
+			}
+			errCb(js, paf.msg, err)
 		}
 		if dch != nil {
 			close(dch)
+		}
+		if closed {
+			return
 		}
 	}
 }
@@ -736,8 +776,7 @@ func (js *jetStream) PublishAsyncPending() int {
 }
 
 // PublishAsyncComplete returns a channel that will be closed when all
-// outstanding asynchronously published messages are acknowledged by the
-// server.
+// outstanding asynchronous publishes have been acknowledged or failed.
 //
 // Callers blocked in PublishMsgAsync waiting for a free slot under
 // PublishAsyncMaxPending are not outstanding yet, so the channel may be
