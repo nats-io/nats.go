@@ -1245,15 +1245,21 @@ func purge() KVDeleteOpt {
 
 // Implementation for Watch
 type watcher struct {
-	mu          sync.Mutex
-	updates     chan KeyValueEntry
-	sub         *nats.Subscription
-	initDone    bool
-	initPending uint64
-	received    uint64
-	stop        chan struct{}
-	stopOnce    sync.Once
-	stopped     bool
+	mu              sync.Mutex
+	updates         chan KeyValueEntry
+	sub             *nats.Subscription
+	initDone        bool
+	initPending     uint64
+	received        uint64
+	seen            map[string]struct{}
+	lastDseq        uint64
+	lastRev         uint64
+	lastDelta       uint64
+	checkingPending bool
+	closed          bool
+	stop            chan struct{}
+	stopOnce        sync.Once
+	stopped         bool
 }
 
 // Updates returns the interior channel.
@@ -1313,7 +1319,7 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 
 	// Gives up once the watcher is stopped or the context ends.
 	send := func(entry KeyValueEntry) {
-		if w.stopped {
+		if w.stopped || w.closed {
 			return
 		}
 		select {
@@ -1324,6 +1330,8 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 			w.stopped = true
 		}
 	}
+
+	isWatchAll := len(keys) == 1 && keys[0] == kv.pre+AllKeys && o.resumeFromRevision == 0
 
 	update := func(m *nats.Msg) {
 		tokens, err := parser.GetMetadataFields(m.Reply)
@@ -1354,6 +1362,8 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 			}
 		}
 		delta := parser.ParseNum(tokens[parser.AckNumPendingTokenPos])
+		rev := parser.ParseNum(tokens[parser.AckStreamSeqTokenPos])
+		dseq := parser.ParseNum(tokens[parser.AckConsumerSeqTokenPos])
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if !o.ignoreDeletes || (op != KeyValueDelete && op != KeyValuePurge) {
@@ -1361,22 +1371,117 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 				bucket:   kv.name,
 				key:      subj,
 				value:    m.Data,
-				revision: parser.ParseNum(tokens[parser.AckStreamSeqTokenPos]),
+				revision: rev,
 				created:  time.Unix(0, int64(parser.ParseNum(tokens[parser.AckTimestampSeqTokenPos]))),
 				delta:    delta,
 				op:       op,
 			}
 			send(entry)
 		}
+		if dseq > w.lastDseq {
+			w.lastDseq = dseq
+		}
+		if rev > w.lastRev {
+			w.lastRev = rev
+		}
+		w.lastDelta = delta
 		// Check if done and initial values.
 		if !w.initDone {
-			w.received++
-			// Use the stable initPending value set at consumer creation.
-			// We're done if we've received all expected messages OR there are no more pending.
-			if w.received >= w.initPending || delta == 0 {
-				w.initDone = true
-				send(nil)
+			if w.seen != nil {
+				if _, ok := w.seen[subj]; !ok {
+					w.seen[subj] = struct{}{}
+					w.received++
+				}
+			} else {
+				w.received++
 			}
+			// Use the stable initPending value set at consumer creation.
+			// When distinct keys haven't reached initPending yet and delta == 0,
+			// verify consumer/stream state off the callback goroutine so transient
+			// pending undercounts during concurrent rewrites do not truncate initial values.
+			if w.received >= w.initPending {
+				w.initDone = true
+				w.seen = nil
+				send(nil)
+			} else if delta == 0 && !w.checkingPending {
+				w.checkingPending = true
+				clearChecking := func() {
+					w.mu.Lock()
+					w.checkingPending = false
+					w.mu.Unlock()
+				}
+				go func() {
+					for {
+						w.mu.Lock()
+						if w.initDone || w.stopped || w.closed || w.lastDelta != 0 || w.sub == nil {
+							w.checkingPending = false
+							w.mu.Unlock()
+							return
+						}
+						atConsumerSeq, atStreamSeq := w.lastDseq, w.lastRev
+						subRef := w.sub
+						w.mu.Unlock()
+
+						stillPending := false
+						if isWatchAll && kv.stream != nil {
+							si, err := kv.stream.Info(ctx)
+							if err != nil {
+								clearChecking()
+								return
+							}
+							if si.State.LastSeq > atStreamSeq {
+								stillPending = true
+							}
+						}
+						if !stillPending {
+							ci, err := subRef.ConsumerInfo()
+							if err != nil {
+								clearChecking()
+								return
+							}
+							if ci.NumPending > 0 || ci.Delivered.Consumer > atConsumerSeq {
+								stillPending = true
+							}
+						}
+
+						w.mu.Lock()
+						if w.initDone || w.stopped || w.closed {
+							w.checkingPending = false
+							w.mu.Unlock()
+							return
+						}
+						if stillPending {
+							if w.lastRev > atStreamSeq || w.lastDseq > atConsumerSeq {
+								w.mu.Unlock()
+								continue
+							}
+							w.checkingPending = false
+							w.mu.Unlock()
+							return
+						}
+						if w.lastRev == atStreamSeq && w.lastDseq == atConsumerSeq {
+							w.initDone = true
+							w.seen = nil
+							send(nil)
+							w.checkingPending = false
+							w.mu.Unlock()
+							return
+						}
+						w.mu.Unlock()
+					}
+				}()
+			}
+		}
+	}
+
+	var initStreamState StreamState
+	var haveStreamState bool
+	if !o.updatesOnly && isWatchAll && kv.stream != nil {
+		if si, err := kv.stream.Info(ctx); err == nil {
+			initStreamState = si.State
+			haveStreamState = true
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 
@@ -1414,6 +1519,7 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 	sub.SetClosedHandler(func(_ string) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		w.closed = true
 		close(w.updates)
 	})
 	// If there were no pending messages at the time of the creation
@@ -1422,11 +1528,31 @@ func (kv *kvs) WatchFiltered(ctx context.Context, keys []string, opts ...WatchOp
 	if !o.updatesOnly {
 		initialPending, err := sub.InitialConsumerPending()
 		if err == nil {
+			if haveStreamState {
+				expectedStart := initStreamState.NumSubjects
+				if o.includeHistory {
+					expectedStart = initStreamState.Msgs
+				}
+				if initialPending < expectedStart {
+					// Re-check StreamState to distinguish a transient consumer pending
+					// undercount during a rewrite from a genuine mid-setup purge/expiry.
+					if si2, err2 := kv.stream.Info(ctx); err2 == nil {
+						expectedAfter := si2.State.NumSubjects
+						if o.includeHistory {
+							expectedAfter = si2.State.Msgs
+						}
+						initialPending = max(initialPending, min(expectedStart, expectedAfter))
+					}
+				}
+			}
 			if initialPending == 0 {
 				w.initDone = true
-				w.updates <- nil
+				send(nil)
 			} else {
 				w.initPending = initialPending
+				if !o.includeHistory {
+					w.seen = make(map[string]struct{}, min(initialPending, 256))
+				}
 			}
 		}
 	} else {
