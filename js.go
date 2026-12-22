@@ -3629,11 +3629,6 @@ func (sub *Subscription) FetchBatch(batch int, opts ...PullOpt) (MessageBatch, e
 		return result, nil
 	}
 	var hbTimer *time.Timer
-	defer func() {
-		if hbTimer != nil {
-			hbTimer.Stop()
-		}
-	}()
 	var hbErr error
 	if o.hb > 0 {
 		hbTimer = time.AfterFunc(2*o.hb, func() {
@@ -3646,6 +3641,9 @@ func (sub *Subscription) FetchBatch(batch int, opts ...PullOpt) (MessageBatch, e
 	cancelContext = false
 	go func() {
 		defer cancel()
+		if hbTimer != nil {
+			defer hbTimer.Stop()
+		}
 		var requestMsgs int
 		for requestMsgs < requestBatch {
 			// Ask for next message and wait if there are no messages
