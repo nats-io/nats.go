@@ -690,15 +690,33 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 		return nil, err
 	}
 
-	defer pubJS.(*jetStream).cleanupReplySub()
+	cleanupReplySub := pubJS.(*jetStream).cleanupReplySub
+	defer func() { cleanupReplySub() }()
 
 	purgePartial := func() {
-		// wait until all pubs are complete or up to default timeout before attempting purge
+		// wait until all pubs are complete or context is done before attempting purge
 		select {
 		case <-pubJS.PublishAsyncComplete():
 		case <-ctx.Done():
 		}
-		_ = obs.stream.Purge(ctx, WithPurgeSubject(chunkSubj))
+		if ctx.Err() == nil {
+			_ = obs.stream.Purge(ctx, WithPurgeSubject(chunkSubj))
+			return
+		}
+
+		// The purge request would fail with a done context. Purge in the
+		// background instead, so that Put does not outlive its context. The
+		// reply subscription is still needed there to receive the acks.
+		cleanup := cleanupReplySub
+		cleanupReplySub = func() {}
+		go func() {
+			defer cleanup()
+			select {
+			case <-pubJS.PublishAsyncComplete():
+			case <-time.After(obs.js.opts.DefaultTimeout):
+			}
+			_ = obs.stream.Purge(context.WithoutCancel(ctx), WithPurgeSubject(chunkSubj))
+		}()
 	}
 
 	m, h := nats.NewMsg(chunkSubj), sha256.New()
@@ -772,6 +790,7 @@ func (obs *obs) Put(ctx context.Context, meta ObjectMeta, r io.Reader) (*ObjectI
 			return nil, err
 		}
 	case <-ctx.Done():
+		purgePartial()
 		return nil, nats.ErrTimeout
 	}
 

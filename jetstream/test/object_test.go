@@ -1776,6 +1776,80 @@ func TestObjectPutPermissionViolation(t *testing.T) {
 	}
 }
 
+func TestObjectPutPurgesChunksWhenContextDone(t *testing.T) {
+	tests := []struct {
+		name string
+		// noAck keeps Put waiting for the chunk acks until its context is done.
+		noAck    bool
+		expected error
+		chunks   uint64
+	}{
+		{name: "while reading", expected: context.Canceled, chunks: 2},
+		{name: "while waiting for acks", noAck: true, expected: nats.ErrTimeout, chunks: 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, _ jetstream.JetStream) {
+				ctx := newTesterCtx(t, 30*time.Second)
+
+				js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(2*time.Second))
+				expectOk(t, err)
+				stream, err := js.CreateStream(ctx, jetstream.StreamConfig{
+					Name:        "OBJ_TEST",
+					Subjects:    []string{"$O.TEST.C.>", "$O.TEST.M.>"},
+					AllowRollup: true,
+					AllowDirect: true,
+					NoAck:       test.noAck,
+				})
+				expectOk(t, err)
+				obs, err := js.ObjectStore(ctx, "TEST")
+				expectOk(t, err)
+
+				putCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+
+				var reads int
+				r := readerFunc(func(p []byte) (int, error) {
+					reads++
+					if reads == 1 {
+						return len(p), nil
+					}
+					// Cancel only once the first chunk is stored.
+					checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+						info, err := stream.Info(ctx)
+						if err != nil {
+							return err
+						}
+						if info.State.Msgs != 1 {
+							return fmt.Errorf("expected 1 stored chunk, got %d", info.State.Msgs)
+						}
+						return nil
+					})
+					cancel()
+					if test.noAck {
+						return 0, io.EOF
+					}
+					return len(p), nil
+				})
+				_, err = obs.Put(putCtx, jetstream.ObjectMeta{Name: "A"}, r)
+				expectErr(t, err, test.expected)
+
+				checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+					info, err := stream.Info(ctx)
+					if err != nil {
+						return err
+					}
+					if info.State.LastSeq != test.chunks || info.State.Msgs != 0 {
+						return fmt.Errorf("expected %d chunks stored and purged, got last sequence %d and %d chunks left",
+							test.chunks, info.State.LastSeq, info.State.Msgs)
+					}
+					return nil
+				})
+			})
+		})
+	}
+}
+
 // TestObjectCloseUnblocksRead is a regression test for
 // https://github.com/nats-io/nats.go/issues/2273: objResult.Read used to
 // hold o.Lock() across the blocking net.Conn.Read, so a concurrent
