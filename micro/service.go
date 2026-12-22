@@ -359,6 +359,9 @@ func AddService(nc *nats.Conn, config Config) (Service, error) {
 		},
 		verbSubs:  make(map[string]*nats.Subscription),
 		endpoints: make([]*Endpoint, 0),
+		// Set before any subscription is made: the STATS handlers read it
+		// as soon as they are subscribed.
+		started: time.Now().UTC(),
 	}
 
 	go svc.asyncDispatcher.run()
@@ -415,7 +418,6 @@ func AddService(nc *nats.Conn, config Config) (Service, error) {
 		}
 	}
 
-	svc.started = time.Now().UTC()
 	return svc, nil
 }
 

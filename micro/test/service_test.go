@@ -1813,6 +1813,53 @@ func TestServiceResetKeepsStarted(t *testing.T) {
 	})
 }
 
+func TestServiceStatsDuringAddService(t *testing.T) {
+	withServer(t, func(t *testing.T, nc *nats.Conn) {
+		statsSubject, err := micro.ControlSubject(micro.StatsVerb, "starting", "")
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		// Keep asking for stats while the service starts, so that requests
+		// reach the STATS handlers as soon as they are subscribed.
+		stop := make(chan struct{})
+		responses := make(chan *nats.Msg, 1)
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if msg, err := nc.Request(statsSubject, nil, 100*time.Millisecond); err == nil {
+					responses <- msg
+					return
+				}
+			}
+		}()
+		defer close(stop)
+
+		srv, err := micro.AddService(nc, micro.Config{Name: "starting", Version: "0.1.0"})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer srv.Stop()
+
+		var msg *nats.Msg
+		select {
+		case msg = <-responses:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Timeout waiting for a STATS response")
+		}
+		var stats micro.Stats
+		if err := json.Unmarshal(msg.Data, &stats); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if stats.Started.IsZero() {
+			t.Fatalf("Expected a STATS response to carry the start time; got: %v", stats.Started)
+		}
+	})
+}
+
 func TestRequestRespond(t *testing.T) {
 	type x struct {
 		A string `json:"a"`
