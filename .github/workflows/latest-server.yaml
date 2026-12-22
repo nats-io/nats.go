@@ -13,7 +13,7 @@ jobs:
         # tester service, matching ci.yaml. The nightly-latest-nats-main image
         # is built daily by the upstream synadia/ntf-server repo against the
         # current nats-server main branch.
-        container: golang:1.26-alpine
+        container: golang:1.27-alpine
         services:
           nats:
             image: synadia/ntf-server:nightly-latest-nats-main
