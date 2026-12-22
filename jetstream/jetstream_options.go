@@ -615,7 +615,8 @@ func FetchHeartbeat(hb time.Duration) FetchOpt {
 }
 
 // FetchContext sets a context for the Fetch operation.
-// The Fetch operation will be canceled if the context is canceled.
+// If the context is already canceled, the fetch returns context.Canceled
+// without sending a pull request. Canceling an in-flight fetch stops it.
 // If the context has a deadline, it will be used to set expiry on pull request.
 func FetchContext(ctx context.Context) FetchOpt {
 	return func(req *pullRequest) error {
@@ -635,7 +636,7 @@ func FetchContext(ctx context.Context) FetchOpt {
 			req.Expires = remaining - buffer
 		}
 
-		return nil
+		return ctx.Err()
 	}
 }
 
