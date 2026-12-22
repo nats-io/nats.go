@@ -1269,7 +1269,55 @@ func TestPullSubscribeFetchDrain(t *testing.T) {
 }
 
 func TestPullSubscribeFetchBatchWithHeartbeat(t *testing.T) {
-	t.Skip("Since v2.10.26 server sends no responders if the consumer is deleted, we need to figure out how else to test missing heartbeats")
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		_, err = js.AddStream(&nats.StreamConfig{
+			Name:     "TEST",
+			Subjects: []string{"foo"},
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		sub, err := js.PullSubscribe("foo", "cons")
+		if err != nil {
+			t.Fatalf("Unexpected error: %s", err)
+		}
+		defer sub.Unsubscribe()
+
+		// Replace the consumer with a plain subscription on its request subject,
+		// so that pull requests get neither heartbeats nor a no responders error.
+		if err := js.DeleteConsumer("TEST", "cons"); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		requests, err := nc.SubscribeSync("$JS.API.CONSUMER.MSG.NEXT.TEST.cons")
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer requests.Unsubscribe()
+		if err := nc.Flush(); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		start := time.Now()
+		msgs, err := sub.FetchBatch(1, nats.MaxWait(5*time.Second), nats.PullHeartbeat(100*time.Millisecond))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		for range msgs.Messages() {
+			t.Fatalf("Expected no messages, got one")
+		}
+		if !errors.Is(msgs.Error(), nats.ErrNoHeartbeat) {
+			t.Fatalf("Expected error: %v; got: %v", nats.ErrNoHeartbeat, msgs.Error())
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("Expected missing heartbeat to be reported before the fetch timeout; took: %v", elapsed)
+		}
+	})
 }
 
 func TestPullSubscribeFetchBatch(t *testing.T) {
