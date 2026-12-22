@@ -731,7 +731,6 @@ func TestHeartbeatMonitorReleasedOnSubscriptionEnd(t *testing.T) {
 		nc := &nats.Conn{}
 		sub := &pullSubscription{
 			consumer:          &pullConsumer{js: &jetStream{conn: nc}},
-			subscription:      &nats.Subscription{}, // not valid, as after the connection was closed
 			done:              make(chan struct{}),
 			errs:              make(chan error, 10),
 			connStatusChanged: nc.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.CLOSED),
@@ -740,7 +739,9 @@ func TestHeartbeatMonitorReleasedOnSubscriptionEnd(t *testing.T) {
 		sub.hbMonitor = sub.scheduleHeartbeatCheck(heartbeat)
 
 		sub.Stop()
-		sub.cleanup()
+		inboxClosed := make(chan struct{})
+		close(inboxClosed)
+		sub.cleanup(&pullInbox{Subscription: &nats.Subscription{}, closed: inboxClosed})
 
 		if timerActive(sub.hbMonitor) {
 			t.Fatal("Expected heartbeat timer to be stopped after cleanup")
@@ -822,6 +823,39 @@ func TestPullSubscriptionDrainConcurrentWithNext(t *testing.T) {
 			}
 		}
 		<-drained
+	}
+}
+
+func TestPullSubscriptionRefillsAfterDrainedInboxIsRead(t *testing.T) {
+	sub := &pullSubscription{
+		consumer:     &pullConsumer{js: &jetStream{conn: &nats.Conn{}}},
+		msgs:         make(chan *nats.Msg, 2),
+		fetchNext:    make(chan *pullRequest, 1),
+		consumeOpts:  &consumeOpts{MaxMessages: 2, ThresholdMessages: 1, StopAfter: 2},
+		pending:      pendingMsgs{msgCount: 2},
+		recovering:   true,
+		inboxDrained: true,
+	}
+	sub.msgs <- &nats.Msg{Subject: "old", Data: []byte("buffered")}
+	msg, err := sub.Next(NextMaxWait(time.Second))
+	if err != nil || string(msg.Data()) != "buffered" {
+		t.Fatalf("Expected buffered delivery from the old inbox, got %v, %v", msg, err)
+	}
+	select {
+	case <-sub.fetchNext:
+		t.Fatal("Refilled before returning the last buffered message")
+	default:
+	}
+	if _, err := sub.Next(NextMaxWait(time.Millisecond)); !errors.Is(err, nats.ErrTimeout) {
+		t.Fatalf("Expected to wait for delivery from the replacement inbox, got %v", err)
+	}
+	select {
+	case req := <-sub.fetchNext:
+		if req.Batch != 1 {
+			t.Fatalf("Expected a pull for the one remaining StopAfter message, got %d", req.Batch)
+		}
+	default:
+		t.Fatal("Expected refill after reading the last buffered message")
 	}
 }
 

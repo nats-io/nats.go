@@ -149,9 +149,8 @@ type (
 		sync.Mutex
 		id                string
 		consumer          *pullConsumer
-		subscription      *nats.Subscription
+		handler           nats.MsgHandler
 		msgs              chan *nats.Msg
-		msgsClosed        atomic.Uint32
 		errs              chan error
 		pending           pendingMsgs
 		hbMonitor         *hbMonitor
@@ -163,6 +162,10 @@ type (
 		consumeOpts       *consumeOpts
 		delivered         int
 		closedCh          chan struct{}
+		recoverInbox      chan struct{}
+		inboxReady        chan struct{}
+		recovering        bool
+		inboxDrained      bool
 		// set by Consume once anything but a 503 arrives, as everything else
 		// comes from the consumer, while a 503 means no consumer served the pull
 		reachedConsumer atomic.Bool
@@ -171,6 +174,11 @@ type (
 		activity atomic.Uint64
 		// noResponders counts 503s in a row: any other message resets it.
 		noResponders atomic.Uint32
+	}
+
+	pullInbox struct {
+		*nats.Subscription
+		closed chan struct{}
 	}
 
 	pendingMsgs struct {
@@ -254,15 +262,7 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 
 	subject := p.js.apiSubject(fmt.Sprintf(apiRequestNextT, p.stream, p.name))
 
-	consumeID := nuid.Next()
-	sub := &pullSubscription{
-		id:          consumeID,
-		consumer:    p,
-		errs:        make(chan error, 10),
-		done:        make(chan struct{}, 1),
-		fetchNext:   make(chan *pullRequest, 1),
-		consumeOpts: consumeOpts,
-	}
+	sub := newPullSubscription(p, consumeOpts)
 	sub.connStatusChanged = p.js.conn.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.CLOSED)
 
 	sub.hbMonitor = sub.scheduleHeartbeatCheck(consumeOpts.Heartbeat)
@@ -270,7 +270,7 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 	p.subs.Store(sub.id, sub)
 	p.Unlock()
 
-	internalHandler := func(msg *nats.Msg) {
+	sub.handler = func(msg *nats.Msg) {
 		if sub.hbMonitor != nil {
 			sub.hbMonitor.Stop()
 		}
@@ -338,8 +338,7 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 			sub.Stop()
 		}
 	}
-	inbox := p.js.conn.NewInbox()
-	sub.subscription, err = p.js.conn.Subscribe(inbox, internalHandler)
+	inbox, err := sub.subscribe()
 	if err != nil {
 		p.subs.Delete(sub.id)
 		p.js.conn.RemoveStatusListener(sub.connStatusChanged)
@@ -348,19 +347,6 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 		}
 		return nil, err
 	}
-	sub.subscription.SetClosedHandler(func(sid string) func(string) {
-		return func(subject string) {
-			p.subs.Delete(sid)
-			sub.draining.CompareAndSwap(1, 0)
-			sub.Lock()
-			if sub.closedCh != nil {
-				close(sub.closedCh)
-				sub.closedCh = nil
-			}
-			sub.Unlock()
-		}
-	}(sub.id))
-
 	sub.Lock()
 	// initial pull
 	sub.resetPendingMsgs()
@@ -374,7 +360,7 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 		Priority:      consumeOpts.Priority,
 		Group:         consumeOpts.Group,
 		PinID:         p.getPinID(),
-	}, subject); err != nil {
+	}, subject, inbox.Subject); err != nil {
 		sub.errs <- err
 	}
 	sub.Unlock()
@@ -404,20 +390,22 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 							sub.errs <- errConnected
 						}
 
-						sub.resetPendingMsgs()
-						sub.requestNext(&pullRequest{
-							Expires:       sub.consumeOpts.Expires,
-							Batch:         sub.pending.msgCount,
-							MaxBytes:      sub.consumeOpts.MaxBytes,
-							Heartbeat:     sub.consumeOpts.Heartbeat,
-							MinPending:    sub.consumeOpts.MinPending,
-							MinAckPending: sub.consumeOpts.MinAckPending,
-							Priority:      sub.consumeOpts.Priority,
-							Group:         sub.consumeOpts.Group,
-							PinID:         p.getPinID(),
-						})
-						if sub.hbMonitor != nil {
-							sub.hbMonitor.Reset(2 * sub.consumeOpts.Heartbeat)
+						if !sub.recovering {
+							sub.resetPendingMsgs()
+							sub.requestNext(&pullRequest{
+								Expires:       sub.consumeOpts.Expires,
+								Batch:         sub.pending.msgCount,
+								MaxBytes:      sub.consumeOpts.MaxBytes,
+								Heartbeat:     sub.consumeOpts.Heartbeat,
+								MinPending:    sub.consumeOpts.MinPending,
+								MinAckPending: sub.consumeOpts.MinAckPending,
+								Priority:      sub.consumeOpts.Priority,
+								Group:         sub.consumeOpts.Group,
+								PinID:         p.getPinID(),
+							})
+							if sub.hbMonitor != nil {
+								sub.hbMonitor.Reset(2 * sub.consumeOpts.Heartbeat)
+							}
 						}
 					}
 					sub.Unlock()
@@ -428,21 +416,7 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 			case err := <-sub.errs:
 				sub.Lock()
 				if errors.Is(err, ErrNoHeartbeat) {
-					sub.resetPendingMsgs()
-					sub.requestNext(&pullRequest{
-						Expires:       sub.consumeOpts.Expires,
-						Batch:         sub.pending.msgCount,
-						MaxBytes:      sub.consumeOpts.MaxBytes,
-						Heartbeat:     sub.consumeOpts.Heartbeat,
-						MinPending:    sub.consumeOpts.MinPending,
-						MinAckPending: sub.consumeOpts.MinAckPending,
-						Priority:      sub.consumeOpts.Priority,
-						Group:         sub.consumeOpts.Group,
-						PinID:         p.getPinID(),
-					})
-					if sub.hbMonitor != nil {
-						sub.hbMonitor.Reset(2 * sub.consumeOpts.Heartbeat)
-					}
+					sub.startInboxRecovery()
 				}
 				sub.Unlock()
 				if sub.consumeOpts.ErrHandler != nil {
@@ -452,13 +426,21 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 					(sub.consumeOpts.AbortOnMissingResource && isResourceNotFound(err)) {
 					sub.Stop()
 				}
+			case <-sub.inboxReady:
+				sub.Lock()
+				sub.finishInboxRecovery()
+				sub.checkPending()
+				if sub.hbMonitor != nil {
+					sub.hbMonitor.Reset(2 * sub.consumeOpts.Heartbeat)
+				}
+				sub.Unlock()
 			case <-sub.done:
 				return
 			}
 		}
 	}()
 
-	go sub.pullMessages(subject)
+	go sub.pullMessages(subject, inbox)
 
 	return sub, nil
 }
@@ -493,6 +475,9 @@ func (s *pullSubscription) incrementDeliveredMsgs() {
 // the buffer to trigger a new pull request.
 // lock should be held before calling this method
 func (s *pullSubscription) checkPending() {
+	if s.recovering || s.closed.Load() == 1 {
+		return
+	}
 	// check if we went below any threshold
 	// we don't want to track bytes threshold if either it's not set or we used
 	// PullMaxMessagesWithBytesLimit
@@ -578,43 +563,19 @@ func (p *pullConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, error
 	p.Lock()
 	subject := p.js.apiSubject(fmt.Sprintf(apiRequestNextT, p.stream, p.name))
 
-	msgs := make(chan *nats.Msg, consumeOpts.MaxMessages)
-
-	consumeID := nuid.Next()
-	sub := &pullSubscription{
-		id:          consumeID,
-		consumer:    p,
-		done:        make(chan struct{}, 1),
-		msgs:        msgs,
-		errs:        make(chan error, 10),
-		fetchNext:   make(chan *pullRequest, 1),
-		consumeOpts: consumeOpts,
-	}
+	sub := newPullSubscription(p, consumeOpts)
+	sub.msgs = make(chan *nats.Msg, consumeOpts.MaxMessages)
 	sub.connStatusChanged = p.js.conn.StatusChanged(nats.CONNECTED, nats.RECONNECTING)
-	inbox := p.js.conn.NewInbox()
-	sub.subscription, err = p.js.conn.ChanSubscribe(inbox, sub.msgs)
+	inbox, err := sub.subscribe()
 	if err != nil {
 		p.Unlock()
 		p.js.conn.RemoveStatusListener(sub.connStatusChanged)
 		return nil, err
 	}
-	sub.subscription.SetClosedHandler(func(sid string) func(string) {
-		return func(subject string) {
-			if sub.draining.Load() != 1 {
-				// if we're not draining, subscription can be closed as soon
-				// as closed handler is called
-				// otherwise, we need to wait until all messages are drained
-				// in Next
-				p.subs.Delete(sid)
-			}
-			sub.closeMsgs()
-		}
-	}(sub.id))
-
 	p.subs.Store(sub.id, sub)
 	p.Unlock()
 
-	go sub.pullMessages(subject)
+	go sub.pullMessages(subject, inbox)
 
 	go func() {
 		// Connection state is tracked here, for the lifetime of the
@@ -717,6 +678,14 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 	}
 
 	for {
+		// A drained channel subscription may still have buffered replies.
+		// Process them before clearing the old inbox's pending counts.
+		if s.inboxDrained && len(s.msgs) == 0 {
+			s.finishInboxRecovery()
+			if hbMonitor != nil {
+				hbMonitor.Reset(2 * s.consumeOpts.Heartbeat)
+			}
+		}
 		s.checkPending()
 		select {
 		case msg, ok := <-s.msgs:
@@ -771,8 +740,7 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 				return nil, err
 			}
 			if errors.Is(err, ErrNoHeartbeat) {
-				s.pending.msgCount = 0
-				s.pending.byteCount = 0
+				s.startInboxRecovery()
 				if s.consumeOpts.ReportMissingHeartbeats {
 					return nil, err
 				}
@@ -788,8 +756,9 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 				if s.consumeOpts.notifyOnReconnect {
 					return nil, errConnected
 				}
-				s.pending.msgCount = 0
-				s.pending.byteCount = 0
+				if !s.recovering {
+					s.pending = pendingMsgs{}
+				}
 				if hbMonitor != nil {
 					hbMonitor.Reset(2 * s.consumeOpts.Heartbeat)
 				}
@@ -799,6 +768,8 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 					hbMonitor.Stop()
 				}
 			}
+		case <-s.inboxReady:
+			s.inboxDrained = true
 		case <-timeoutCh:
 			return nil, nats.ErrTimeout
 		case <-ctxDone:
@@ -998,18 +969,7 @@ func (s *pullSubscription) Drain() {
 // fully stopped/drained. When the channel is closed, no more messages
 // will be received and processing is complete.
 func (s *pullSubscription) Closed() <-chan struct{} {
-	s.Lock()
-	defer s.Unlock()
-	closedCh := s.closedCh
-	if closedCh == nil {
-		closedCh = make(chan struct{})
-		s.closedCh = closedCh
-	}
-	if !s.subscription.IsValid() {
-		close(s.closedCh)
-		s.closedCh = nil
-	}
-	return closedCh
+	return s.closedCh
 }
 
 // Fetch sends a single request to retrieve given number of messages.
@@ -1107,6 +1067,7 @@ func (p *pullConsumer) fetch(req *pullRequest) (MessageBatch, error) {
 	}
 	res := &fetchResult{msgs: make(chan Msg, resultBufferSize)}
 	sub := &pullSubscription{consumer: p}
+	var subscription *nats.Subscription
 	var expiryTimer, heartbeatTimer *time.Timer
 	var stopContext func() bool
 	var heartbeatDeadline time.Time
@@ -1131,15 +1092,15 @@ func (p *pullConsumer) fetch(req *pullRequest) (MessageBatch, error) {
 		if stopContext != nil {
 			stopContext()
 		}
-		if sub.subscription != nil {
-			sub.subscription.Unsubscribe()
+		if subscription != nil {
+			subscription.Unsubscribe()
 		}
 		close(res.msgs)
 	}
 
 	inbox := p.js.conn.NewInbox()
 	var err error
-	sub.subscription, err = p.js.conn.Subscribe(inbox, func(msg *nats.Msg) {
+	subscription, err = p.js.conn.Subscribe(inbox, func(msg *nats.Msg) {
 		res.Lock()
 		defer res.Unlock()
 		if res.done {
@@ -1187,13 +1148,13 @@ func (p *pullConsumer) fetch(req *pullRequest) (MessageBatch, error) {
 	}
 	// The pull request bounds the number and size of messages, so the
 	// subscription can queue replies without a second fixed-size buffer.
-	if err := sub.subscription.SetPendingLimits(-1, -1); err != nil {
+	if err := subscription.SetPendingLimits(-1, -1); err != nil {
 		finish(err)
 		return nil, err
 	}
 	req.PinID = p.getPinID()
 	subject := p.js.apiSubject(fmt.Sprintf(apiRequestNextT, p.stream, p.name))
-	if err := sub.pull(req, subject); err != nil {
+	if err := sub.pull(req, subject, inbox); err != nil {
 		finish(err)
 		return nil, err
 	}
@@ -1265,13 +1226,70 @@ func (p *pullConsumer) Next(opts ...FetchOpt) (Msg, error) {
 	return nil, res.Error()
 }
 
-func (s *pullSubscription) pullMessages(subject string) {
+func newPullSubscription(consumer *pullConsumer, opts *consumeOpts) *pullSubscription {
+	return &pullSubscription{
+		id:           nuid.Next(),
+		consumer:     consumer,
+		consumeOpts:  opts,
+		errs:         make(chan error, 10),
+		done:         make(chan struct{}),
+		closedCh:     make(chan struct{}),
+		fetchNext:    make(chan *pullRequest, 1),
+		recoverInbox: make(chan struct{}, 1),
+		inboxReady:   make(chan struct{}, 1),
+	}
+}
+
+func (s *pullSubscription) subscribe() (*pullInbox, error) {
+	nc := s.consumer.js.conn
+	subject := nc.NewInbox()
+	var sub *nats.Subscription
+	var err error
+	if s.msgs == nil {
+		sub, err = nc.Subscribe(subject, s.handler)
+	} else {
+		sub, err = nc.ChanSubscribe(subject, s.msgs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	inbox := &pullInbox{Subscription: sub, closed: make(chan struct{})}
+	sub.SetClosedHandler(func(string) { close(inbox.closed) })
+	return inbox, nil
+}
+
+// startInboxRecovery suspends refills until the sender drains the old inbox.
+// The subscription lock must be held.
+func (s *pullSubscription) startInboxRecovery() {
+	// The ordered consumer replaces its own consumer after a missed heartbeat.
+	if s.recovering || s.closed.Load() == 1 || s.consumeOpts.notifyOnReconnect {
+		return
+	}
+	s.recovering = true
+	s.recoverInbox <- struct{}{}
+}
+
+// finishInboxRecovery frees the reservations for the old inbox once its
+// buffered replies have been processed. The subscription lock must be held.
+func (s *pullSubscription) finishInboxRecovery() {
+	s.pending = pendingMsgs{}
+	s.inboxDrained = false
+	s.recovering = false
+}
+
+func (s *pullSubscription) pullMessages(subject string, inbox *pullInbox) {
+	defer func() { s.cleanup(inbox) }()
+	// For Consume the status goroutine reports connection closure before
+	// stopping. Messages relies on the closing of its message channel.
+	var inboxClosed <-chan struct{}
 	for {
+		if s.msgs != nil {
+			inboxClosed = inbox.closed
+		}
 		select {
 		case req := <-s.fetchNext:
-			if err := s.pull(req, subject); err != nil {
+			if err := s.pull(req, subject, inbox.Subject); err != nil {
 				if errors.Is(err, ErrMsgIteratorClosed) {
-					s.cleanup()
 					return
 				}
 				// Do not block forever on a full errs channel once
@@ -1281,17 +1299,44 @@ func (s *pullSubscription) pullMessages(subject string) {
 				case <-s.done:
 				}
 			}
+		case <-s.recoverInbox:
+			replacement, err := s.replaceInbox(inbox)
+			if err != nil {
+				if s.msgs == nil && (errors.Is(err, nats.ErrConnectionClosed) || errors.Is(err, nats.ErrConnectionDraining)) {
+					// Let Consume report the terminal connection event.
+					<-s.done
+				}
+				return
+			}
+			inbox = replacement
+			s.inboxReady <- struct{}{}
+		case <-inboxClosed:
+			return
 		case <-s.done:
-			s.cleanup()
 			return
 		}
 	}
 }
 
-func (s *pullSubscription) closeMsgs() {
-	if s.msgsClosed.CompareAndSwap(0, 1) {
-		close(s.msgs)
+func (s *pullSubscription) replaceInbox(inbox *pullInbox) (*pullInbox, error) {
+	// Discard any unsent pull reserved for the old inbox. The sender
+	// serializes retirement with publishes made to that inbox.
+	select {
+	case <-s.fetchNext:
+	default:
 	}
+	if err := inbox.Drain(); err != nil && inbox.IsValid() {
+		return nil, err
+	}
+	select {
+	case <-inbox.closed:
+	case <-s.done:
+		return nil, ErrMsgIteratorClosed
+	}
+	if s.closed.Load() == 1 {
+		return nil, ErrMsgIteratorClosed
+	}
+	return s.subscribe()
 }
 
 func (s *pullSubscription) scheduleHeartbeatCheck(dur time.Duration) *hbMonitor {
@@ -1308,13 +1353,8 @@ func (s *pullSubscription) scheduleHeartbeatCheck(dur time.Duration) *hbMonitor 
 	}
 }
 
-func (s *pullSubscription) cleanup() {
-	// For now this function does not need to hold the lock.
-	// Holding the lock here might cause a deadlock if Next()
-	// is already holding the lock and waiting.
-	// The fields that are read (subscription, hbMonitor)
-	// are read only (Only written on creation of pullSubscription).
-
+func (s *pullSubscription) cleanup(inbox *pullInbox) {
+	s.Stop()
 	// The status listener and the heartbeat timer have to be released
 	// even if the subscription is no longer valid (e.g. the connection
 	// was closed before Stop or Drain was called). Otherwise the armed
@@ -1327,22 +1367,35 @@ func (s *pullSubscription) cleanup() {
 	if s.hbMonitor != nil {
 		s.hbMonitor.Close()
 	}
-	if s.subscription == nil || !s.subscription.IsValid() {
-		s.closed.Store(1)
-		return
+	if inbox != nil {
+		if inbox.IsValid() {
+			if s.draining.Load() == 1 {
+				if !inbox.IsDraining() {
+					_ = inbox.Drain()
+				}
+			} else {
+				_ = inbox.Unsubscribe()
+			}
+		}
+		<-inbox.closed
 	}
-	drainMode := s.draining.Load() == 1
-	if drainMode {
-		s.subscription.Drain()
+	if s.msgs == nil {
+		s.draining.Store(0)
+		s.consumer.subs.Delete(s.id)
 	} else {
-		s.subscription.Unsubscribe()
+		if s.draining.Load() != 1 {
+			s.consumer.subs.Delete(s.id)
+		}
+		close(s.msgs)
 	}
-	s.closed.Store(1)
+	if s.closedCh != nil {
+		close(s.closedCh)
+	}
 }
 
 // pull sends a pull request to the server and waits for messages using a subscription from [pullSubscription].
 // Messages will be fetched up to given batch_size or until there are no more messages or timeout is returned
-func (s *pullSubscription) pull(req *pullRequest, subject string) error {
+func (s *pullSubscription) pull(req *pullRequest, subject, reply string) error {
 	s.consumer.Lock()
 	defer s.consumer.Unlock()
 	if s.closed.Load() == 1 {
@@ -1355,8 +1408,6 @@ func (s *pullSubscription) pull(req *pullRequest, subject string) error {
 	if err != nil {
 		return err
 	}
-	reply := s.subscription.Subject
-
 	if err := s.consumer.js.conn.PublishRequest(subject, reply, reqJSON); err != nil {
 		return err
 	}
