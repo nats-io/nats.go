@@ -237,7 +237,8 @@ func TestUserCredentialsChainedFile(t *testing.T) {
 	chainedFile = createTmpFileTS(t, []byte("invalid content"))
 	defer os.Remove(chainedFile)
 	nc, err = nats.Connect(clientURL, nats.UserCredentials(chainedFile))
-	if !errors.Is(err, nkeys.ErrNoJWTFound) {
+	if err == nil || !strings.Contains(err.Error(),
+		"error signing nonce: unable to extract key pair from file") {
 		if nc != nil {
 			nc.Close()
 		}
