@@ -480,6 +480,13 @@ func (nc *Conn) processMsgArgs(arg []byte) error {
 	if nc.ps.ma.size < 0 {
 		return fmt.Errorf("nats: processMsgArgs Bad or Missing Size: '%s'", arg)
 	}
+	if nc.info.MaxPayload > 0 && int64(nc.ps.ma.size) > nc.info.MaxPayload {
+		// The server's own advertised max_payload is only enforced on
+		// the outbound (publish) side; without this, a declared inbound
+		// size is used directly to size a buffer before any of the
+		// payload bytes it claims have actually arrived.
+		return fmt.Errorf("nats: message size %d exceeds the server's max payload %d", nc.ps.ma.size, nc.info.MaxPayload)
+	}
 	return nil
 }
 
@@ -530,6 +537,9 @@ func (nc *Conn) processHeaderMsgArgs(arg []byte) error {
 	}
 	if nc.ps.ma.size < 0 {
 		return fmt.Errorf("nats: processHeaderMsgArgs Bad or Missing Size: '%s'", arg)
+	}
+	if nc.info.MaxPayload > 0 && int64(nc.ps.ma.size) > nc.info.MaxPayload {
+		return fmt.Errorf("nats: message size %d exceeds the server's max payload %d", nc.ps.ma.size, nc.info.MaxPayload)
 	}
 	return nil
 }

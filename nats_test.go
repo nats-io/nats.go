@@ -625,6 +625,20 @@ func TestParserOK(t *testing.T) {
 	}
 }
 
+// A MSG/HMSG line declaring a payload size larger than the server's own
+// advertised max_payload must be rejected before a buffer is sized from
+// it, the same way the server's limit is already enforced on publish.
+func TestParserRejectsDeclaredSizeOverMaxPayload(t *testing.T) {
+	c := &Conn{}
+	c.ps = &parseState{}
+	c.info.MaxPayload = 1024
+
+	msg := []byte("MSG foo.bar 1 999999999\r\n")
+	if err := c.parse(msg); err == nil {
+		t.Fatal("expected an error for a declared size over max_payload, got nil")
+	}
+}
+
 func TestParserShouldFail(t *testing.T) {
 	c := &Conn{}
 	c.ps = &parseState{}

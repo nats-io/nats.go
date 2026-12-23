@@ -1020,6 +1020,12 @@ func (js *js) StreamInfo(stream string, opts ...JSOpt) (*StreamInfo, error) {
 			}
 			return nil, resp.Error
 		}
+		if resp.StreamInfo == nil {
+			// No error was reported, but the reply carried none of the
+			// StreamInfo fields either (e.g. an empty JSON object), so
+			// the embedded pointer was never populated.
+			return nil, fmt.Errorf("nats: invalid stream info response for %q", stream)
+		}
 
 		var total int
 		// for backwards compatibility
@@ -1392,6 +1398,11 @@ func (js *js) getMsg(name string, mreq *apiMsgGetRequest, opts ...JSOpt) (*RawSt
 	}
 
 	msg := resp.Message
+	if msg == nil {
+		// No error was reported, but the reply carried no "message"
+		// member either.
+		return nil, fmt.Errorf("nats: invalid message get response for stream %q", name)
+	}
 
 	var hdr Header
 	if len(msg.Header) > 0 {
