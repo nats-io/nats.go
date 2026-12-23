@@ -1810,6 +1810,55 @@ func TestTimeoutWriterRecovery(t *testing.T) {
 	}
 }
 
+func TestTimeoutWriterHandshakeDeadline(t *testing.T) {
+	soon, late := time.Now().Add(time.Minute), time.Now().Add(time.Hour)
+	for _, test := range []struct {
+		name     string
+		hdl      *time.Time
+		deadline time.Time // Zero if the timeout applies.
+		reset    time.Time
+	}{
+		{"none", nil, time.Time{}, time.Time{}},
+		{"cleared", &time.Time{}, time.Time{}, time.Time{}},
+		{"before timeout", &soon, soon, soon},
+		{"after timeout", &late, time.Time{}, late},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dc := &deadlineConn{}
+			tw := &timeoutWriter{conn: dc, timeout: 10 * time.Minute, hdl: test.hdl}
+			start := time.Now()
+			if _, err := tw.Write([]byte("foo")); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if len(dc.deadlines) != 2 {
+				t.Fatalf("Expected 2 write deadlines, got %v", dc.deadlines)
+			}
+			deadline, reset := dc.deadlines[0], dc.deadlines[1]
+			if test.deadline.IsZero() {
+				if d := deadline.Sub(start); d < tw.timeout || d > tw.timeout+time.Minute {
+					t.Fatalf("Expected write deadline in %v, got %v", tw.timeout, d)
+				}
+			} else if !deadline.Equal(test.deadline) {
+				t.Fatalf("Expected write deadline %v, got %v", test.deadline, deadline)
+			}
+			if !reset.Equal(test.reset) {
+				t.Fatalf("Expected write deadline to be reset to %v, got %v", test.reset, reset)
+			}
+		})
+	}
+}
+
+// deadlineConn records the write deadlines that are set.
+type deadlineConn struct {
+	mockConn
+	deadlines []time.Time
+}
+
+func (dc *deadlineConn) SetWriteDeadline(t time.Time) error {
+	dc.deadlines = append(dc.deadlines, t)
+	return nil
+}
+
 func TestValidateSubject(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1912,6 +1961,134 @@ func TestInProcessServerConnectError(t *testing.T) {
 	}
 	if !errors.Is(err, providerErr) {
 		t.Fatalf("Expected error to wrap %v, got: %v", providerErr, err)
+	}
+}
+
+// pipeProvider is an InProcessConnProvider that hands the server's side of
+// each connection to serve. A net.Pipe has no buffer, so the client's writes
+// block for as long as serve isn't reading.
+type pipeProvider func(conn net.Conn)
+
+func (serve pipeProvider) InProcessConn() (net.Conn, error) {
+	cli, srv := net.Pipe()
+	go serve(srv)
+	return cli, nil
+}
+
+func TestConnectTimeoutServerNotReading(t *testing.T) {
+	cert, pool := hostOnlyTLSCert(t)
+	const timeout = 250 * time.Millisecond
+
+	for _, test := range []struct {
+		name string
+		tls  bool
+		opts []Option
+	}{
+		{"default flusher timeout", false, nil},
+		{"no flusher timeout", false, []Option{FlusherTimeout(0)}},
+		{"tls", true, []Option{Secure(&tls.Config{RootCAs: pool, ServerName: "localhost"})}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conns := make(chan net.Conn, 1)
+			tlsErrCh := make(chan error, 1)
+			provider := pipeProvider(func(conn net.Conn) {
+				conns <- conn
+				fmt.Fprintf(conn, "INFO {\"tls_required\":%v}\r\n", test.tls)
+				if test.tls {
+					tlsErrCh <- tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}}).Handshake()
+				}
+			})
+
+			errCh := make(chan error, 1)
+			start := time.Now()
+			go func() {
+				nc, err := Connect(_EMPTY_, append(test.opts, InProcessServer(provider), Timeout(timeout))...)
+				if err == nil {
+					nc.Close()
+				}
+				errCh <- err
+			}()
+			conn := <-conns
+			defer conn.Close()
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("Expected %v, got: %v", os.ErrDeadlineExceeded, err)
+				}
+				if elapsed := time.Since(start); elapsed < timeout {
+					t.Fatalf("Expected connect to wait for %v, took %v", timeout, elapsed)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("Connect did not return after its timeout of %v", timeout)
+			}
+			// Must have stalled after the TLS handshake, not during it.
+			if test.tls {
+				if err := <-tlsErrCh; err != nil {
+					t.Fatalf("Error on TLS handshake: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestReconnectTimeoutServerNotReading(t *testing.T) {
+	const timeout = 250 * time.Millisecond
+
+	var attempts atomic.Int32
+	stalled := make(chan net.Conn, 1)
+	provider := pipeProvider(func(conn net.Conn) {
+		conn.Write([]byte("INFO {}\r\n"))
+		if attempts.Add(1) > 1 {
+			select {
+			case stalled <- conn:
+			default:
+				conn.Close()
+			}
+			return
+		}
+		// Accept the first connection, then drop it.
+		br := bufio.NewReader(conn)
+		for range 2 {
+			br.ReadString('\n')
+		}
+		conn.Write([]byte(pongProto))
+		conn.Close()
+	})
+
+	errCh := make(chan error, 1)
+	start := time.Now()
+	nc, err := Connect(_EMPTY_, InProcessServer(provider), Timeout(timeout),
+		MaxReconnects(-1), ReconnectWait(10*time.Millisecond), ReconnectJitter(0, 0),
+		ReconnectErrHandler(func(_ *Conn, err error) {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}))
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer nc.Close()
+
+	conn := <-stalled
+	defer conn.Close()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Expected %v, got: %v", os.ErrDeadlineExceeded, err)
+		}
+		if elapsed := time.Since(start); elapsed < timeout {
+			t.Fatalf("Expected reconnect attempt to wait for %v, took %v", timeout, elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Reconnect attempt did not end after its timeout of %v", timeout)
+	}
+
+	// The failed attempt must not leave its connection open.
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("Expected %v, got: %v", io.EOF, err)
 	}
 }
 

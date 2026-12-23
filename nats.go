@@ -406,7 +406,8 @@ type Options struct {
 	// Defaults to 1s.
 	ReconnectJitterTLS time.Duration
 
-	// Timeout sets the timeout for a Dial operation on a connection.
+	// Timeout sets the timeout for a Dial operation on a connection,
+	// and for the NATS handshake that follows it.
 	// Defaults to 2s.
 	Timeout time.Duration
 
@@ -416,6 +417,7 @@ type Options struct {
 
 	// FlusherTimeout is the maximum time to wait for write operations
 	// to the underlying connection to complete (including the flusher loop).
+	// Writes during the handshake are also bounded by Timeout.
 	// Defaults to 1m.
 	FlusherTimeout time.Duration
 
@@ -673,6 +675,7 @@ type Conn struct {
 	current *Server
 	urls    map[string]struct{} // Keep track of all known URLs (used by processInfo)
 	conn    net.Conn
+	hdl     time.Time // Deadline of the handshake in progress, or zero.
 	bw      *natsWriter
 	br      *natsReader
 	fch     chan struct{}
@@ -1411,7 +1414,8 @@ func WriteBufferSize(size int) Option {
 	}
 }
 
-// Timeout is an Option to set the timeout for Dial on a connection.
+// Timeout is an Option to set the timeout for Dial on a connection,
+// and for the NATS handshake that follows it.
 // Defaults to 2s.
 func Timeout(t time.Duration) Option {
 	return func(o *Options) error {
@@ -2383,7 +2387,7 @@ func (nc *Conn) bindToNewConn() {
 func (nc *Conn) newWriter() io.Writer {
 	var w io.Writer = nc.conn
 	if nc.Opts.FlusherTimeout > 0 {
-		w = &timeoutWriter{conn: nc.conn, timeout: nc.Opts.FlusherTimeout}
+		w = &timeoutWriter{conn: nc.conn, timeout: nc.Opts.FlusherTimeout, hdl: &nc.hdl}
 	}
 	return w
 }
@@ -2980,11 +2984,30 @@ func isConnClosedError(err error) bool {
 	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 }
 
+// setHandshakeDeadline bounds all reads and writes of the handshake, zero clears it.
+// Lock should be held.
+func (nc *Conn) setHandshakeDeadline(deadline time.Time) {
+	nc.hdl = deadline
+	nc.conn.SetDeadline(deadline)
+}
+
 // Process a connected connection and initialize properly.
-func (nc *Conn) processConnectInit() error {
-	// Set our deadline for the whole connect process
-	nc.conn.SetDeadline(time.Now().Add(nc.Opts.Timeout))
-	defer nc.conn.SetDeadline(time.Time{})
+func (nc *Conn) processConnectInit() (err error) {
+	// Set our deadline for the NATS handshake
+	nc.setHandshakeDeadline(time.Now().Add(nc.Opts.Timeout))
+	defer func() {
+		nc.setHandshakeDeadline(time.Time{})
+		if err == nil {
+			return
+		}
+		// Close right away, the flush in close() could block on a server that isn't reading.
+		// Closing the TLS connection itself could as well, as it first sends an alert.
+		if tc, ok := nc.conn.(*tls.Conn); ok {
+			tc.NetConn().Close()
+		} else {
+			nc.conn.Close()
+		}
+	}()
 
 	// Set our status to connecting.
 	nc.changeConnStatus(CONNECTING)
@@ -3001,7 +3024,7 @@ func (nc *Conn) processConnectInit() error {
 	// TLS is not authenticated, so a failed attempt leaves the server info as
 	// it was.
 	info := nc.info
-	err := nc.processExpectedInfo()
+	err = nc.processExpectedInfo()
 	if err != nil {
 		if nc.tlsAfterInfo() {
 			nc.info = info
@@ -3441,7 +3464,7 @@ func (nc *Conn) sendConnect() error {
 // PINGs on the way, for up to Timeout from now. When the time runs out
 // before anything arrives, the connection goes on without it.
 func (nc *Conn) readPostPongInfo() error {
-	nc.conn.SetDeadline(time.Now().Add(nc.Opts.Timeout))
+	nc.setHandshakeDeadline(time.Now().Add(nc.Opts.Timeout))
 	c := &control{}
 	for {
 		proto, err := nc.readProto()
@@ -7288,12 +7311,21 @@ func sigHandler(nonce []byte, seedFile string) ([]byte, error) {
 type timeoutWriter struct {
 	timeout time.Duration
 	conn    net.Conn
+	hdl     *time.Time // The connection's handshake deadline.
 }
 
 // Write implements the io.Writer interface.
 func (tw *timeoutWriter) Write(p []byte) (int, error) {
-	tw.conn.SetWriteDeadline(time.Now().Add(tw.timeout))
+	deadline, reset := time.Now().Add(tw.timeout), time.Time{}
+	// The timeout must not extend the deadline of a handshake in progress.
+	if tw.hdl != nil && !tw.hdl.IsZero() {
+		reset = *tw.hdl
+		if reset.Before(deadline) {
+			deadline = reset
+		}
+	}
+	tw.conn.SetWriteDeadline(deadline)
 	n, err := tw.conn.Write(p)
-	tw.conn.SetWriteDeadline(time.Time{})
+	tw.conn.SetWriteDeadline(reset)
 	return n, err
 }
