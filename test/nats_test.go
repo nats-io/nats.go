@@ -465,9 +465,9 @@ func TestNkeyAuth(t *testing.T) {
 }
 
 func TestProxySignature(t *testing.T) {
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	pub, _ := kp.PublicKey()
-	untrusted, _ := nkeys.CreateUser()
+	untrusted, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 
 	authBody := `authorization {
   users: [
@@ -523,7 +523,7 @@ func TestProxySignature(t *testing.T) {
 }
 
 func TestProxySignatureNotSupported(t *testing.T) {
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 
 	// Without trusted proxies or nkeys, the server sends no nonce.
 	authBody := `authorization {
