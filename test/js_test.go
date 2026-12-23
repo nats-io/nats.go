@@ -10288,6 +10288,110 @@ func TestJetStreamSubscribeContextCancel(t *testing.T) {
 				return fmt.Errorf("Consumer still active, got: %v (info=%+v)", err, info)
 			})
 		})
+
+		t.Run("drain delivers pending messages", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var received atomic.Int32
+			release := make(chan struct{})
+			base := getStableNumGoroutine(t)
+			sub, err := js.Subscribe("bar", func(msg *nats.Msg) {
+				<-release
+				received.Add(1)
+			}, nats.Context(ctx))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+				if pending, _, err := sub.Pending(); err != nil || pending != toSend {
+					return fmt.Errorf("Expected %d pending messages, got %d (err=%v)", toSend, pending, err)
+				}
+				return nil
+			})
+
+			closed := sub.StatusChanged(nats.SubscriptionClosed)
+			if err := sub.Drain(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-closed:
+				t.Fatal("Subscription closed with messages pending")
+			case <-time.After(250 * time.Millisecond):
+			}
+			close(release)
+			select {
+			case <-closed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Timed out waiting for the drain to complete")
+			}
+			if got := received.Load(); got != int32(toSend) {
+				t.Fatalf("Expected %d messages, got %d", toSend, got)
+			}
+			checkNoGoroutineLeak(t, base, "Drain()")
+		})
+
+		t.Run("auto unsubscribe waits for max messages", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			sub, err := js.SubscribeSync("foo.auto", nats.Context(ctx))
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := sub.StatusChanged(nats.SubscriptionClosed)
+			if err := sub.AutoUnsubscribe(2); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-closed:
+				t.Fatal("Subscription closed before reaching the max")
+			case <-time.After(250 * time.Millisecond):
+			}
+			if _, err := js.Publish("foo.auto", []byte("foo")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sub.NextMsg(time.Second); err != nil {
+				t.Fatal(err)
+			}
+
+			// The context still applies while below the max.
+			cancel()
+			select {
+			case <-closed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Timed out waiting for the context to unsubscribe")
+			}
+		})
+
+		t.Run("close releases the context goroutine", func(t *testing.T) {
+			// An existing consumer, so the server starts nothing new for it.
+			if _, err := js.AddConsumer("TEST", &nats.ConsumerConfig{
+				Durable:        "close",
+				DeliverSubject: "deliver.close",
+				AckPolicy:      nats.AckExplicitPolicy,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			base := getStableNumGoroutine(t)
+			nc2, err := nats.Connect(nc.ConnectedUrl())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer nc2.Close()
+			js2, err := nc2.JetStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := js2.SubscribeSync("bar", nats.Bind("TEST", "close"), nats.Context(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			nc2.Close()
+			checkNoGoroutineLeak(t, base, "Close()")
+		})
 	})
 }
 

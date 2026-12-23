@@ -1491,7 +1491,7 @@ type jsSub struct {
 	// context set on js.Subscribe used e.g. to recreate ordered consumer
 	ctx context.Context
 
-	// Cancellation function to cancel context on drain/unsubscribe.
+	// Cancels the derived context once the subscription is removed or the connection is closed.
 	cancel func()
 }
 

@@ -5528,6 +5528,11 @@ func (nc *Conn) removeSub(s *Subscription) {
 			jsi.csfct.Stop()
 			jsi.csfct = nil
 		}
+		// Cancel the attached context only now: its watcher unsubscribes,
+		// which would cut short a drain or an auto unsubscribe.
+		if jsi.cancel != nil {
+			jsi.cancel()
+		}
 	}
 
 	if s.typ != AsyncSubscription {
@@ -5883,19 +5888,6 @@ func (nc *Conn) unsubscribe(sub *Subscription, max int, drainMode bool) error {
 		nc.subsMu.RUnlock()
 		nc.bw.appendString(fmt.Sprintf(unsubProto, sid, maxStr))
 		nc.kickFlusher()
-	}
-
-	// For JetStream subscriptions cancel the attached context if there is any.
-	var cancel func()
-	sub.mu.Lock()
-	jsi := sub.jsi
-	if jsi != nil {
-		cancel = jsi.cancel
-		jsi.cancel = nil
-	}
-	sub.mu.Unlock()
-	if cancel != nil {
-		cancel()
 	}
 
 	return nil
@@ -6546,6 +6538,11 @@ func (nc *Conn) close(status Status, doCBs bool, err error) {
 			close(s.mch)
 		}
 		s.mch = nil
+
+		// Release the goroutine waiting on the JS subscription's context.
+		if s.jsi != nil && s.jsi.cancel != nil {
+			s.jsi.cancel()
+		}
 
 		// Call closed handler for non-AsyncSubscription types (AsyncSubscription handlers
 		// are called by waitForMsgs when it exits)
