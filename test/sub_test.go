@@ -1647,6 +1647,57 @@ func TestSubscribe_ClosedHandler(t *testing.T) {
 	})
 }
 
+func TestClosedHandlerNoDeadlock(t *testing.T) {
+	t.Run("unsubscribe", func(t *testing.T) {
+		withServerInstance(t, func(t *testing.T, _ *nats.Conn, inst *testservice.Instance) {
+			nc, err := nats.Connect(inst.Servers[0].URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := nc.SubscribeSync("foo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := make(chan struct{})
+			sub.SetClosedHandler(func(string) {
+				_, _ = sub.Delivered()
+				close(called)
+			})
+			go sub.Unsubscribe()
+			select {
+			case <-called:
+				nc.Close()
+			case <-time.After(time.Second):
+				t.Fatal("Unsubscribe deadlocked in closed handler")
+			}
+		})
+	})
+
+	t.Run("connection close", func(t *testing.T) {
+		withServerInstance(t, func(t *testing.T, _ *nats.Conn, inst *testservice.Instance) {
+			nc, err := nats.Connect(inst.Servers[0].URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := nc.ChanSubscribe("bar", make(chan *nats.Msg, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := make(chan struct{})
+			sub.SetClosedHandler(func(string) {
+				nc.IsClosed()
+				close(called)
+			})
+			go nc.Close()
+			select {
+			case <-called:
+			case <-time.After(time.Second):
+				t.Fatal("Close deadlocked in closed handler")
+			}
+		})
+	})
+}
+
 func TestSubscriptionEvents(t *testing.T) {
 	t.Run("default events", func(t *testing.T) {
 		withServer(t, func(t *testing.T, nc *nats.Conn) {
