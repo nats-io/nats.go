@@ -588,8 +588,8 @@ func FetchMaxBytes(maxBytes int) FetchOpt {
 
 // FetchMaxWait sets custom timeout for fetching predefined batch of messages.
 //
-// If not provided, a default of 30 seconds will be used. [Consumer.FetchBytes]
-// caps that default at the consumer's MaxRequestExpires.
+// If not provided, a default of 30 seconds will be used, capped at the
+// consumer's MaxRequestExpires.
 func FetchMaxWait(timeout time.Duration) FetchOpt {
 	return func(req *pullRequest) error {
 		if timeout <= 0 {

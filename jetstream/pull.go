@@ -1068,7 +1068,7 @@ func (p *pullConsumer) Fetch(batch int, opts ...FetchOpt) (MessageBatch, error) 
 func (p *pullConsumer) fetchWithOpts(batch int, allowMaxBytes bool, opts ...FetchOpt) (MessageBatch, error) {
 	req := &pullRequest{
 		Batch:         batch,
-		Expires:       DefaultExpires,
+		Expires:       unset,
 		Heartbeat:     unset,
 		allowMaxBytes: allowMaxBytes,
 	}
@@ -1082,17 +1082,8 @@ func (p *pullConsumer) fetchWithOpts(batch int, allowMaxBytes bool, opts ...Fetc
 		return nil, fmt.Errorf("%w: cannot specify both FetchContext and FetchMaxWait", ErrInvalidOption)
 	}
 
-	// if heartbeat was not explicitly set, set it to 5 seconds for longer pulls
-	// and disable it for shorter pulls
-	if req.Heartbeat == unset {
-		if req.Expires >= 10*time.Second {
-			req.Heartbeat = 5 * time.Second
-		} else {
-			req.Heartbeat = 0
-		}
-	}
-	if req.Expires < 2*req.Heartbeat {
-		return nil, fmt.Errorf("%w: expiry time should be at least 2 times the heartbeat", ErrInvalidOption)
+	if err := req.setExpiryDefaults(&p.info.Load().Config); err != nil {
+		return nil, err
 	}
 
 	return p.fetch(req)
@@ -1117,6 +1108,17 @@ func (p *pullConsumer) FetchBytes(maxBytes int, opts ...FetchOpt) (MessageBatch,
 		return nil, fmt.Errorf("%w: cannot specify both FetchContext and FetchMaxWait", ErrInvalidOption)
 	}
 
+	if err := req.setExpiryDefaults(limits); err != nil {
+		return nil, err
+	}
+
+	return p.fetch(req)
+}
+
+// setExpiryDefaults fills in the expiry and heartbeat of a single pull request
+// if the caller did not set them. The default expiry is capped at the
+// consumer's MaxRequestExpires.
+func (req *pullRequest) setExpiryDefaults(limits *ConsumerConfig) error {
 	expiryCapped := false
 	if req.Expires == unset {
 		req.Expires, expiryCapped = cappedExpires(limits)
@@ -1135,10 +1137,9 @@ func (p *pullConsumer) FetchBytes(maxBytes int, opts ...FetchOpt) (MessageBatch,
 		req.Heartbeat = min(req.Heartbeat, req.Expires/2)
 	}
 	if req.Expires < 2*req.Heartbeat {
-		return nil, fmt.Errorf("%w: expiry time should be at least 2 times the heartbeat", ErrInvalidOption)
+		return fmt.Errorf("%w: expiry time should be at least 2 times the heartbeat", ErrInvalidOption)
 	}
-
-	return p.fetch(req)
+	return nil
 }
 
 // FetchNoWait sends a single request to retrieve given number of messages.
