@@ -4738,7 +4738,7 @@ func (h Header) Get(key string) string {
 	if h == nil {
 		return _EMPTY_
 	}
-	if v := h[key]; v != nil {
+	if v := h[key]; len(v) > 0 {
 		return v[0]
 	}
 	return _EMPTY_
@@ -5109,7 +5109,6 @@ func (nc *Conn) createNewRequestAndSend(subj string, hdr, data []byte) (chan *Ms
 	respInbox := nc.newRespInbox()
 	token := respInbox[nc.respSubLen:]
 
-	nc.respMap[token] = mch
 	if nc.respMux == nil {
 		// Create the response subscription we will use for all new style responses.
 		// This will be on an _INBOX with an additional terminal token. The subscription
@@ -5121,9 +5120,13 @@ func (nc *Conn) createNewRequestAndSend(subj string, hdr, data []byte) (chan *Ms
 		}
 		nc.respMux = s
 	}
+	nc.respMap[token] = mch
 	nc.mu.Unlock()
 
 	if err := nc.publish(subj, respInbox, false, hdr, data); err != nil {
+		nc.mu.Lock()
+		delete(nc.respMap, token)
+		nc.mu.Unlock()
 		return nil, token, err
 	}
 
@@ -7255,7 +7258,12 @@ func expandPath(p string) (string, error) {
 }
 
 func nkeyPairFromSeedFile(seedFile string) (nkeys.KeyPair, error) {
-	contents, err := os.ReadFile(seedFile)
+	path, err := expandPath(seedFile)
+	if err != nil {
+		return nil, fmt.Errorf("nats: %w", err)
+	}
+
+	contents, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("nats: %w", err)
 	}

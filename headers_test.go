@@ -174,6 +174,13 @@ func TestHeaderValidValues(t *testing.T) {
 	}
 }
 
+func TestHeaderGetEmptyValueSlice(t *testing.T) {
+	h := Header{"X-Test": []string{}}
+	if value := h.Get("X-Test"); value != "" {
+		t.Fatalf("expected an empty value for an empty value slice, got %q", value)
+	}
+}
+
 func TestHeaderNewlineValue(t *testing.T) {
 	m := NewMsg("foo")
 	m.Header.Set("X-Test", "line1\nline2\rline3")

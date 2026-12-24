@@ -596,6 +596,47 @@ func TestPullConsumerMessagesConcurrentStopAndDrain(t *testing.T) {
 	})
 }
 
+func TestPullConsumerFetchAlreadyCanceled(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 5*time.Second)
+		stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "EVENTS", Subjects: []string{"events"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckNonePolicy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.Publish(ctx, "events", []byte("first")); err != nil {
+			t.Fatal(err)
+		}
+
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		opt := jetstream.FetchContext(canceled)
+		// A pull can advance the consumer even if cancellation wins the
+		// race with the reply. Check the sends instead of relying on timing.
+		before := nc.Stats().OutMsgs
+		if batch, err := c.Fetch(1, opt); batch != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("Fetch: expected nil batch and context.Canceled, got %T, %v", batch, err)
+		}
+		if batch, err := c.FetchBytes(1024, opt); batch != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("FetchBytes: expected nil batch and context.Canceled, got %T, %v", batch, err)
+		}
+		if msg, err := c.Next(opt); msg != nil || !errors.Is(err, context.Canceled) {
+			t.Errorf("Next: expected nil message and context.Canceled, got %T, %v", msg, err)
+		}
+		if sent := nc.Stats().OutMsgs - before; sent != 0 {
+			t.Fatalf("Already canceled fetches sent %d requests", sent)
+		}
+
+		msg, err := c.Next(jetstream.FetchMaxWait(time.Second))
+		if err != nil || string(msg.Data()) != "first" {
+			t.Fatalf("Expected the first message to remain available, got %v, %v", msg, err)
+		}
+	})
+}
+
 func TestPullConsumerFetchRace(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx := newTesterCtx(t, 5*time.Second)

@@ -90,7 +90,10 @@ func (p *pushConsumer) Consume(handler MessageHandler, opts ...PushConsumeOpt) (
 			}
 		}()
 		status, descr := msg.Header.Get("Status"), msg.Header.Get("Description")
-		if status == "" {
+		// The server only sends idle heartbeats and flow control requests
+		// to a push consumer, with status 100 and no payload. Anything else
+		// is a stream message, even if it has its own "Status" header.
+		if len(msg.Data) > 0 || status != statusControlMsg {
 			jsMsg := p.js.toJSMsg(msg)
 			handler(jsMsg)
 			return

@@ -20,6 +20,7 @@ package nats
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -2156,6 +2157,44 @@ func (d *failDialer) Dial(network, address string) (net.Conn, error) {
 	default:
 	}
 	return nil, errors.New("dial failed")
+}
+
+func TestRequestCleanupOnSendError(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		want error
+	}{
+		{"subscribe", ErrConnectionClosed},
+		{"publish", ErrReconnectBufExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			nc, err := Connect(DefaultURL, SetCustomDialer(&failDialer{}),
+				RetryOnFailedConnect(true), ReconnectBufSize(-1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.want == ErrConnectionClosed {
+				// Fail the initial response subscription.
+				nc.Close()
+			} else {
+				defer nc.Close()
+			}
+
+			if _, err := nc.Request("foo", nil, time.Second); err != test.want {
+				t.Fatalf("Request returned %v, want %v", err, test.want)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if _, err := nc.RequestWithContext(ctx, "foo", nil); err != test.want {
+				t.Fatalf("RequestWithContext returned %v, want %v", err, test.want)
+			}
+			nc.mu.RLock()
+			defer nc.mu.RUnlock()
+			if n := len(nc.respMap); n != 0 {
+				t.Fatalf("%d pending requests after send errors, want 0", n)
+			}
+		})
+	}
 }
 
 func TestForceReconnectRestoresBackoff(t *testing.T) {

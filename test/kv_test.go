@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -809,6 +810,61 @@ func TestKeyValuePurgeDeletesMarkerThreshold(t *testing.T) {
 	})
 }
 
+func TestKeyValuePurgeDeletesPreservesNewerRevisions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+	}{
+		{"remove marker", -1},
+		{"keep marker", time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+				expectOk(t, err)
+				kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "TEST", History: 10})
+				expectOk(t, err)
+				_, err = kv.PutString("key", "old")
+				expectOk(t, err)
+				expectOk(t, kv.Delete("key"))
+				updates := []string{"recreated", "updated"}
+
+				// Recreate and update the key after the scan observes its delete marker.
+				beforePurge := func(subject string, _ []byte) {
+					if subject == "$JS.API.STREAM.PURGE.KV_TEST" {
+						for _, value := range updates {
+							_, err := kv.PutString("key", value)
+							expectOk(t, err)
+						}
+					}
+				}
+				tracedJS, err := nc.JetStream(nats.ClientTrace{RequestSent: beforePurge})
+				expectOk(t, err)
+				bucket, err := tracedJS.KeyValue("TEST")
+				expectOk(t, err)
+				err = bucket.PurgeDeletes(nats.Context(ctx), nats.DeleteMarkersOlderThan(tc.age))
+				expectOk(t, err)
+
+				history, err := kv.History("key", nats.Context(ctx))
+				expectOk(t, err)
+				want := updates
+				if tc.age > 0 {
+					want = append([]string{""}, updates...) // delete marker
+				}
+				var got []string
+				for _, entry := range history {
+					got = append(got, string(entry.Value()))
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("Expected remaining values %q, got %q", want, got)
+				}
+			})
+		})
+	}
+}
+
 func TestKeyValueKeys(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
@@ -1230,7 +1286,7 @@ func TestListKeyValueStores(t *testing.T) {
 			withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 				js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
 				expectOk(t, err)
-				// create stream without the chunk subject, but with KV_ prefix
+				// a stream with the KV_ prefix is listed whatever its subjects
 				_, err = js.AddStream(&nats.StreamConfig{Name: "KV_FOO", Subjects: []string{"FOO.*"}})
 				expectOk(t, err)
 				// create stream with chunk subject, but without "KV_" prefix
@@ -1247,19 +1303,63 @@ func TestListKeyValueStores(t *testing.T) {
 					}
 					names = append(names, name)
 				}
-				if len(names) != test.bucketsNum {
-					t.Fatalf("Invalid number of stream names; want: %d; got: %d", test.bucketsNum, len(names))
+				if len(names) != test.bucketsNum+1 {
+					t.Fatalf("Invalid number of stream names; want: %d; got: %d", test.bucketsNum+1, len(names))
 				}
 				infos := make([]nats.KeyValueStatus, 0)
 				for info := range js.KeyValueStores() {
 					infos = append(infos, info)
 				}
-				if len(infos) != test.bucketsNum {
-					t.Fatalf("Invalid number of streams; want: %d; got: %d", test.bucketsNum, len(infos))
+				if len(infos) != test.bucketsNum+1 {
+					t.Fatalf("Invalid number of streams; want: %d; got: %d", test.bucketsNum+1, len(infos))
 				}
 			})
 		})
 	}
+}
+
+func TestListKeyValueStoresIncludesMirrors(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		expectOk(t, err)
+
+		_, err = js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "ORIGIN"})
+		expectOk(t, err)
+		// A mirrored bucket has no subjects of its own.
+		_, err = js.CreateKeyValue(&nats.KeyValueConfig{
+			Bucket: "MIRROR",
+			Mirror: &nats.StreamSource{Name: "ORIGIN"},
+		})
+		expectOk(t, err)
+		// Streams named KV_<name> are listed whatever their subjects, as nats.js,
+		// nats.java and the CLI list them. ORDERS is not listed.
+		_, err = js.AddStream(&nats.StreamConfig{Name: "KV_FOO", Subjects: []string{"FOO.*"}})
+		expectOk(t, err)
+		_, err = js.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"ORDERS.*"}})
+		expectOk(t, err)
+		_, err = js.AddStream(&nats.StreamConfig{Name: "KV_ORDERS", Mirror: &nats.StreamSource{Name: "ORDERS"}})
+		expectOk(t, err)
+
+		expected := []string{"FOO", "MIRROR", "ORDERS", "ORIGIN"}
+
+		names := make([]string, 0)
+		for name := range js.KeyValueStoreNames() {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		if !slices.Equal(names, expected) {
+			t.Fatalf("Expected bucket names %v, got %v", expected, names)
+		}
+
+		names = names[:0]
+		for info := range js.KeyValueStores() {
+			names = append(names, info.Bucket())
+		}
+		slices.Sort(names)
+		if !slices.Equal(names, expected) {
+			t.Fatalf("Expected buckets %v, got %v", expected, names)
+		}
+	})
 }
 
 func TestKeyValueMirrorCrossDomains(t *testing.T) {

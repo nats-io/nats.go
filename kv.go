@@ -931,13 +931,17 @@ func (kv *kvs) PurgeDeletes(opts ...PurgeOpt) error {
 		purgeOpts = append(purgeOpts, Context(o.ctx))
 	}
 	for _, entry := range deleteMarkers {
+		// The purge sequence is exclusive. Preserve revisions written after the scan.
+		pr.Sequence = entry.Revision()
+		if olderThan <= 0 || !entry.Created().After(limit) {
+			pr.Sequence++
+		} else if pr.Sequence == 1 {
+			// There is nothing before the first revision. Older servers treat seq=1 as unbounded.
+			continue
+		}
 		b.WriteString(kv.pre)
 		b.WriteString(entry.Key())
 		pr.Subject = b.String()
-		pr.Keep = 0
-		if olderThan > 0 && entry.Created().After(limit) {
-			pr.Keep = 1
-		}
 		if err := kv.js.purgeStream(kv.stream, &pr, purgeOpts...); err != nil {
 			return err
 		}
@@ -1326,7 +1330,7 @@ func (kv *kvs) Status() (KeyValueStatus, error) {
 // KeyValueStoreNames is used to retrieve a list of key value store names
 func (js *js) KeyValueStoreNames() <-chan string {
 	ch := make(chan string)
-	l := &streamNamesLister{js: js.listContext(fmt.Sprintf(kvSubjectsTmpl, "*"))}
+	l := &streamNamesLister{js: js.listContext(_EMPTY_)}
 	go func() {
 		defer close(ch)
 		for l.Next() {
@@ -1345,7 +1349,7 @@ func (js *js) KeyValueStoreNames() <-chan string {
 // KeyValueStores is used to retrieve a list of key value store statuses
 func (js *js) KeyValueStores() <-chan KeyValueStatus {
 	ch := make(chan KeyValueStatus)
-	l := &streamLister{js: js.listContext(fmt.Sprintf(kvSubjectsTmpl, "*"))}
+	l := &streamLister{js: js.listContext(_EMPTY_)}
 	go func() {
 		defer close(ch)
 		for l.Next() {
