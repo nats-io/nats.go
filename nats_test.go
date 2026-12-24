@@ -1915,6 +1915,74 @@ func TestInProcessServerConnectError(t *testing.T) {
 	}
 }
 
+// TestReconnectClosesConnAfterPendingFlushFailure verifies that a failed
+// pending-publish flush closes the connection so reconnect can continue.
+func TestReconnectClosesConnAfterPendingFlushFailure(t *testing.T) {
+	var attempts atomic.Int32
+	reconnected := make(chan struct{})
+	nc, err := Connect("nats://placeholder:4222",
+		InProcessServer(reconnectFailProvider(func() net.Conn {
+			return &reconnectFailConn{attempt: int(attempts.Add(1)), closed: make(chan struct{})}
+		})),
+		ReconnectWait(10*time.Millisecond),
+		DisconnectErrHandler(func(c *Conn, _ error) {
+			_ = c.Publish("subject", []byte("pending"))
+		}),
+		ReconnectHandler(func(*Conn) { close(reconnected) }),
+	)
+	if err != nil {
+		t.Fatalf("Error on connect: %v", err)
+	}
+	defer nc.Close()
+
+	select {
+	case <-reconnected:
+	case <-time.After(time.Second):
+		t.Fatal("Did not reconnect after pending flush error")
+	}
+}
+
+type reconnectFailProvider func() net.Conn
+
+func (p reconnectFailProvider) InProcessConn() (net.Conn, error) {
+	return p(), nil
+}
+
+type reconnectFailConn struct {
+	mockConn
+	attempt int
+	reads   int
+	writes  int
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (c *reconnectFailConn) Read(p []byte) (int, error) {
+	if c.reads == 0 {
+		c.reads++
+		return copy(p, "INFO {\"max_payload\":1048576}\r\nPONG\r\n"), nil
+	}
+	if c.attempt == 1 {
+		return 0, io.EOF
+	}
+	<-c.closed
+	return 0, io.EOF
+}
+
+func (c *reconnectFailConn) Write(p []byte) (int, error) {
+	if c.attempt == 2 {
+		if c.writes++; c.writes == 3 { // Pending publish flush after CONNECT and PING.
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+	return len(p), nil
+}
+
+func (c *reconnectFailConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
 // TestParseServerURLPreservesTLSName covers the implicit-IP-URL → preserved-
 // hostname behavior in parseServerURL: when a gossiped (implicit) server URL
 // is an IP and the connection is secure, the entry's tlsName is set to the

@@ -3790,6 +3790,10 @@ func (nc *Conn) doReconnect(err error, forceReconnect bool) {
 		// Now send off and clear pending buffer
 		nc.err = nc.flushReconnectPendingItems()
 		if nc.err != nil {
+			if nc.conn != nil {
+				_ = nc.conn.Close()
+				nc.conn = nil
+			}
 			nc.changeConnStatus(RECONNECTING)
 			// Stop the ping timer (if set)
 			nc.stopPingTimer()
