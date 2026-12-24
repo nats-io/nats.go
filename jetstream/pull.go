@@ -40,6 +40,10 @@ type (
 		// error. An optional timeout or context can be provided using NextOpt
 		// options. If none are provided, Next will block indefinitely until a
 		// message is available, iterator is closed or a heartbeat error occurs.
+		//
+		// If a pull request exceeds one of the consumer's limits, Next returns
+		// ErrMaxRequestExceeded. The error is not terminal: the pull is retried
+		// every 2x heartbeat, and messages arrive once the limit is raised.
 		Next(opts ...NextOpt) (Msg, error)
 
 		// Stop unsubscribes from the stream and cancels subscription. Calling
@@ -163,6 +167,10 @@ type (
 		consumeOpts       *consumeOpts
 		delivered         int
 		closedCh          chan struct{}
+		// retryAt is set while the last pull was rejected over a consumer
+		// limit: the silence that follows is expected, and the pull is
+		// retried then.
+		retryAt time.Time
 		// set by Consume once anything but a 503 arrives, as everything else
 		// comes from the consumer, while a 503 means no consumer served the pull
 		reachedConsumer atomic.Bool
@@ -226,7 +234,8 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 	if handler == nil {
 		return nil, ErrHandlerRequired
 	}
-	consumeOpts, err := parseConsumeOpts(false, opts...)
+	info := p.info.Load()
+	consumeOpts, err := parseConsumeOpts(false, &info.Config, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
 	}
@@ -236,7 +245,6 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 		consumeOpts.noResourceCheck = true
 	}
 
-	info := p.info.Load()
 	priorityGroups := info.Config.PriorityGroups
 	if len(priorityGroups) != 0 {
 		if consumeOpts.Group == "" {
@@ -427,6 +435,7 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 				}
 			case err := <-sub.errs:
 				sub.Lock()
+				rejected := !sub.retryAt.IsZero()
 				if errors.Is(err, ErrNoHeartbeat) {
 					sub.resetPendingMsgs()
 					sub.requestNext(&pullRequest{
@@ -445,6 +454,10 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 					}
 				}
 				sub.Unlock()
+				// the rejection behind this silence was already reported
+				if errors.Is(err, ErrNoHeartbeat) && rejected {
+					continue
+				}
 				if sub.consumeOpts.ErrHandler != nil {
 					sub.consumeOpts.ErrHandler(sub, err)
 				}
@@ -507,8 +520,11 @@ func (s *pullSubscription) checkPending() {
 				maxBytes = s.consumeOpts.MaxBytes
 			} else {
 				maxBytes = s.consumeOpts.MaxBytes - s.pending.byteCount
-				// when working with max bytes only, always ask for full batch
-				batchSize = s.consumeOpts.MaxMessages
+				// when working with max bytes only, always ask for full batch,
+				// unless the consumer caps it: that would overfill the buffer
+				if s.consumeOpts.MaxMessages == defaultBatchMaxBytesOnly {
+					batchSize = s.consumeOpts.MaxMessages
+				}
 			}
 		}
 		if s.consumeOpts.StopAfter > 0 {
@@ -543,7 +559,9 @@ func (s *pullSubscription) checkPending() {
 
 // requestNext queues req for pullMessages, giving up once the
 // subscription is done.
+// lock should be held before calling this method
 func (s *pullSubscription) requestNext(req *pullRequest) {
+	s.retryAt = time.Time{}
 	select {
 	case s.fetchNext <- req:
 	case <-s.done:
@@ -556,12 +574,12 @@ func (s *pullSubscription) requestNext(req *pullRequest) {
 //
 // See [Consumer.Messages] for more details.
 func (p *pullConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, error) {
-	consumeOpts, err := parseMessagesOpts(false, opts...)
+	info := p.info.Load()
+	consumeOpts, err := parseMessagesOpts(false, &info.Config, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOption, err)
 	}
 
-	info := p.info.Load()
 	priorityGroups := info.Config.PriorityGroups
 	if len(priorityGroups) != 0 {
 		if consumeOpts.Group == "" {
@@ -717,8 +735,26 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 	}
 
 	for {
+		// A rejected pull is retried at retryAt, which also holds for a
+		// NextMaxWait shorter than the heartbeat. Buffered messages are read
+		// first: a new pull would not leave room for them.
+		if !s.retryAt.IsZero() && len(s.msgs) == 0 && !time.Now().Before(s.retryAt) {
+			s.pending = pendingMsgs{}
+			if hbMonitor != nil {
+				hbMonitor.Reset(2 * s.consumeOpts.Heartbeat)
+			}
+		}
 		s.checkPending()
+		// Still waiting for the retry: no heartbeat is expected until then.
+		var retry <-chan time.Time
+		if !s.retryAt.IsZero() {
+			retry = time.After(time.Until(s.retryAt))
+			if hbMonitor != nil {
+				hbMonitor.Stop()
+			}
+		}
 		select {
+		case <-retry:
 		case msg, ok := <-s.msgs:
 			if !ok {
 				// if msgs channel is closed, it means that subscription was either drained or stopped
@@ -737,6 +773,9 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 			if hbMonitor != nil {
 				hbMonitor.Reset(2 * s.consumeOpts.Heartbeat)
 			}
+			if !s.retryAt.IsZero() {
+				s.retryAt = time.Now().Add(2 * s.consumeOpts.Heartbeat)
+			}
 			userMsg, msgErr := checkMsg(msg)
 			if !errors.Is(msgErr, nats.ErrNoResponders) {
 				s.activity.Add(1)
@@ -754,6 +793,9 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 				}
 				if errors.Is(notifyErr, nats.ErrNoResponders) {
 					s.startResourceCheck()
+				}
+				if errors.Is(notifyErr, ErrMaxRequestExceeded) {
+					return nil, notifyErr
 				}
 				continue
 			}
@@ -795,6 +837,8 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 				}
 			}
 			if errors.Is(err, errDisconnected) {
+				// the reconnect sends a new pull, so drop a pending retry
+				s.retryAt = time.Time{}
 				if hbMonitor != nil {
 					hbMonitor.Stop()
 				}
@@ -815,6 +859,9 @@ func (s *pullSubscription) handleStatusMsg(msg *nats.Msg, msgErr error) (error, 
 	if !errors.Is(msgErr, nats.ErrTimeout) && !errors.Is(msgErr, ErrMaxBytesExceeded) && !errors.Is(msgErr, ErrBatchCompleted) {
 		if errors.Is(msgErr, ErrConsumerDeleted) || errors.Is(msgErr, ErrBadRequest) {
 			return msgErr, nil
+		}
+		if errors.Is(msgErr, ErrMaxRequestExceeded) {
+			s.retryAt = time.Now().Add(2 * s.consumeOpts.Heartbeat)
 		}
 		if errors.Is(msgErr, ErrPinIDMismatch) {
 			s.consumer.setPinID("")
@@ -1021,7 +1068,7 @@ func (p *pullConsumer) Fetch(batch int, opts ...FetchOpt) (MessageBatch, error) 
 func (p *pullConsumer) fetchWithOpts(batch int, allowMaxBytes bool, opts ...FetchOpt) (MessageBatch, error) {
 	req := &pullRequest{
 		Batch:         batch,
-		Expires:       DefaultExpires,
+		Expires:       unset,
 		Heartbeat:     unset,
 		allowMaxBytes: allowMaxBytes,
 	}
@@ -1035,17 +1082,8 @@ func (p *pullConsumer) fetchWithOpts(batch int, allowMaxBytes bool, opts ...Fetc
 		return nil, fmt.Errorf("%w: cannot specify both FetchContext and FetchMaxWait", ErrInvalidOption)
 	}
 
-	// if heartbeat was not explicitly set, set it to 5 seconds for longer pulls
-	// and disable it for shorter pulls
-	if req.Heartbeat == unset {
-		if req.Expires >= 10*time.Second {
-			req.Heartbeat = 5 * time.Second
-		} else {
-			req.Heartbeat = 0
-		}
-	}
-	if req.Expires < 2*req.Heartbeat {
-		return nil, fmt.Errorf("%w: expiry time should be at least 2 times the heartbeat", ErrInvalidOption)
+	if err := req.setExpiryDefaults(&p.info.Load().Config); err != nil {
+		return nil, err
 	}
 
 	return p.fetch(req)
@@ -1053,10 +1091,11 @@ func (p *pullConsumer) fetchWithOpts(batch int, allowMaxBytes bool, opts ...Fetc
 
 // FetchBytes is used to retrieve up to a provided bytes from the stream.
 func (p *pullConsumer) FetchBytes(maxBytes int, opts ...FetchOpt) (MessageBatch, error) {
+	limits := &p.info.Load().Config
 	req := &pullRequest{
-		Batch:     defaultBatchMaxBytesOnly,
+		Batch:     cappedBatch(defaultBatchMaxBytesOnly, limits),
 		MaxBytes:  maxBytes,
-		Expires:   DefaultExpires,
+		Expires:   unset,
 		Heartbeat: unset,
 	}
 	for _, opt := range opts {
@@ -1069,6 +1108,22 @@ func (p *pullConsumer) FetchBytes(maxBytes int, opts ...FetchOpt) (MessageBatch,
 		return nil, fmt.Errorf("%w: cannot specify both FetchContext and FetchMaxWait", ErrInvalidOption)
 	}
 
+	if err := req.setExpiryDefaults(limits); err != nil {
+		return nil, err
+	}
+
+	return p.fetch(req)
+}
+
+// setExpiryDefaults fills in the expiry and heartbeat of a single pull request
+// if the caller did not set them. The default expiry is capped at the
+// consumer's MaxRequestExpires.
+func (req *pullRequest) setExpiryDefaults(limits *ConsumerConfig) error {
+	expiryCapped := false
+	if req.Expires == unset {
+		req.Expires, expiryCapped = cappedExpires(limits)
+	}
+
 	// if heartbeat was not explicitly set, set it to 5 seconds for longer pulls
 	// and disable it for shorter pulls
 	if req.Heartbeat == unset {
@@ -1078,11 +1133,13 @@ func (p *pullConsumer) FetchBytes(maxBytes int, opts ...FetchOpt) (MessageBatch,
 			req.Heartbeat = 0
 		}
 	}
-	if req.Expires < 2*req.Heartbeat {
-		return nil, fmt.Errorf("%w: expiry time should be at least 2 times the heartbeat", ErrInvalidOption)
+	if expiryCapped {
+		req.Heartbeat = min(req.Heartbeat, req.Expires/2)
 	}
-
-	return p.fetch(req)
+	if req.Expires < 2*req.Heartbeat {
+		return fmt.Errorf("%w: expiry time should be at least 2 times the heartbeat", ErrInvalidOption)
+	}
+	return nil
 }
 
 // FetchNoWait sends a single request to retrieve given number of messages.
@@ -1363,11 +1420,11 @@ func (s *pullSubscription) pull(req *pullRequest, subject string) error {
 	return nil
 }
 
-func parseConsumeOpts(ordered bool, opts ...PullConsumeOpt) (*consumeOpts, error) {
+func parseConsumeOpts(ordered bool, limits *ConsumerConfig, opts ...PullConsumeOpt) (*consumeOpts, error) {
 	consumeOpts := &consumeOpts{
 		MaxMessages:             unset,
 		MaxBytes:                unset,
-		Expires:                 DefaultExpires,
+		Expires:                 unset,
 		Heartbeat:               unset,
 		ReportMissingHeartbeats: true,
 		StopAfter:               unset,
@@ -1377,17 +1434,17 @@ func parseConsumeOpts(ordered bool, opts ...PullConsumeOpt) (*consumeOpts, error
 			return nil, err
 		}
 	}
-	if err := consumeOpts.setDefaults(ordered); err != nil {
+	if err := consumeOpts.setDefaults(ordered, limits); err != nil {
 		return nil, err
 	}
 	return consumeOpts, nil
 }
 
-func parseMessagesOpts(ordered bool, opts ...PullMessagesOpt) (*consumeOpts, error) {
+func parseMessagesOpts(ordered bool, limits *ConsumerConfig, opts ...PullMessagesOpt) (*consumeOpts, error) {
 	consumeOpts := &consumeOpts{
 		MaxMessages:             unset,
 		MaxBytes:                unset,
-		Expires:                 DefaultExpires,
+		Expires:                 unset,
 		Heartbeat:               unset,
 		ReportMissingHeartbeats: true,
 		StopAfter:               unset,
@@ -1397,13 +1454,32 @@ func parseMessagesOpts(ordered bool, opts ...PullMessagesOpt) (*consumeOpts, err
 			return nil, err
 		}
 	}
-	if err := consumeOpts.setDefaults(ordered); err != nil {
+	if err := consumeOpts.setDefaults(ordered, limits); err != nil {
 		return nil, err
 	}
 	return consumeOpts, nil
 }
 
-func (consumeOpts *consumeOpts) setDefaults(ordered bool) error {
+// cappedBatch caps a default batch size at the consumer's MaxRequestBatch.
+func cappedBatch(batch int, limits *ConsumerConfig) int {
+	if limits.MaxRequestBatch > 0 {
+		return min(batch, limits.MaxRequestBatch)
+	}
+	return batch
+}
+
+// cappedExpires returns the default expiry capped at the consumer's
+// MaxRequestExpires, and whether it was capped.
+func cappedExpires(limits *ConsumerConfig) (time.Duration, bool) {
+	if limits.MaxRequestExpires > 0 && limits.MaxRequestExpires < DefaultExpires {
+		return limits.MaxRequestExpires, true
+	}
+	return DefaultExpires, false
+}
+
+// setDefaults fills in defaults for options the caller did not set, capped at
+// the consumer's request limits. Explicit values are kept as given.
+func (consumeOpts *consumeOpts) setDefaults(ordered bool, limits *ConsumerConfig) error {
 	if ordered && consumeOpts.AbortOnMissingResource {
 		return errors.New("abort on missing resource is not supported for ordered consumers")
 	}
@@ -1413,10 +1489,10 @@ func (consumeOpts *consumeOpts) setDefaults(ordered bool) error {
 	}
 	if consumeOpts.MaxBytes != unset && !consumeOpts.LimitSize {
 		// we used PullMaxBytes setting, set MaxMessages to a high value
-		consumeOpts.MaxMessages = defaultBatchMaxBytesOnly
+		consumeOpts.MaxMessages = cappedBatch(defaultBatchMaxBytesOnly, limits)
 	} else if consumeOpts.MaxMessages == unset {
 		// otherwise, if max messages is not set, set it to default value
-		consumeOpts.MaxMessages = DefaultMaxMessages
+		consumeOpts.MaxMessages = cappedBatch(DefaultMaxMessages, limits)
 	}
 	// if user did not set max bytes, set it to 0
 	if consumeOpts.MaxBytes == unset {
@@ -1430,6 +1506,11 @@ func (consumeOpts *consumeOpts) setDefaults(ordered bool) error {
 	if consumeOpts.ThresholdBytes == 0 {
 		// half of the max bytes, rounded up
 		consumeOpts.ThresholdBytes = int(math.Ceil(float64(consumeOpts.MaxBytes) / 2))
+	}
+
+	expiryCapped := false
+	if consumeOpts.Expires == unset {
+		consumeOpts.Expires, expiryCapped = cappedExpires(limits)
 	}
 
 	// set default heartbeats
@@ -1447,6 +1528,9 @@ func (consumeOpts *consumeOpts) setDefaults(ordered bool) error {
 			// cap the heartbeat to 30 seconds
 			consumeOpts.Heartbeat = 30 * time.Second
 		}
+	}
+	if expiryCapped {
+		consumeOpts.Heartbeat = min(consumeOpts.Heartbeat, consumeOpts.Expires/2)
 	}
 	if consumeOpts.Heartbeat > consumeOpts.Expires/2 {
 		return fmt.Errorf("%w: the value of Heartbeat must be less than 50%% of expiry", ErrInvalidOption)

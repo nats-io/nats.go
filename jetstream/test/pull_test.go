@@ -509,6 +509,40 @@ func TestPullConsumerFetch(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("default expiry is capped at consumer request limit", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 20*time.Second)
+			_, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{MaxRequestExpires: 5 * time.Second}, 3)
+			sent := pullRequests(t, nc, "foo")
+
+			msg, err := c.Next()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			msg.Ack()
+			want := pullRequestPayload{Batch: 1, Expires: 5 * time.Second}
+			if got := waitForPullRequest(t, sent, 0); got != want {
+				t.Fatalf("Unexpected pull request; want %+v; got %+v", want, got)
+			}
+
+			// an explicit heartbeat too long for the capped expiry is lowered
+			msgs, err := c.Fetch(2, jetstream.FetchHeartbeat(10*time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			for msg := range msgs.Messages() {
+				msg.Ack()
+			}
+			if msgs.Error() != nil {
+				t.Fatalf("Unexpected error: %v", msgs.Error())
+			}
+			want = pullRequestPayload{Batch: 2, Expires: 5 * time.Second, Heartbeat: 2500 * time.Millisecond}
+			if got := waitForPullRequest(t, sent, 1); got != want {
+				t.Fatalf("Unexpected pull request; want %+v; got %+v", want, got)
+			}
+		})
+	})
 }
 
 func TestPullConsumerMessagesConcurrentStopAndDrain(t *testing.T) {
@@ -943,6 +977,62 @@ func TestPullConsumerFetchBytes(t *testing.T) {
 			if _, err := c.FetchBytes(1000, jetstream.FetchMaxBytes(1000)); !errors.Is(err, jetstream.ErrInvalidOption) {
 				t.Fatalf("Expected error: %v; got: %v", jetstream.ErrInvalidOption, err)
 			}
+		})
+	})
+
+	t.Run("defaults are capped at consumer request limits", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 20*time.Second)
+			_, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{MaxRequestBatch: 5, MaxRequestExpires: 5 * time.Second}, 20)
+			sent := pullRequests(t, nc, "foo")
+			cancelCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			for _, test := range []struct {
+				name      string
+				opts      []jetstream.FetchOpt
+				heartbeat time.Duration
+			}{
+				{name: "no options"},
+				{name: "context without deadline", opts: []jetstream.FetchOpt{jetstream.FetchContext(cancelCtx)}},
+				{name: "heartbeat", opts: []jetstream.FetchOpt{jetstream.FetchHeartbeat(10 * time.Second)}, heartbeat: 2500 * time.Millisecond},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					before := len(sent())
+					msgs, err := c.FetchBytes(1<<20, test.opts...)
+					if err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+					var received int
+					for msg := range msgs.Messages() {
+						msg.Ack()
+						received++
+					}
+					if msgs.Error() != nil {
+						t.Fatalf("Unexpected error: %v", msgs.Error())
+					}
+					if received != 5 {
+						t.Fatalf("Expected 5 messages; got %d", received)
+					}
+					want := pullRequestPayload{Batch: 5, Expires: 5 * time.Second, Heartbeat: test.heartbeat}
+					if got := waitForPullRequest(t, sent, before); got != want {
+						t.Fatalf("Unexpected pull request; want %+v; got %+v", want, got)
+					}
+				})
+			}
+
+			t.Run("explicit max wait is sent as given", func(t *testing.T) {
+				msgs, err := c.FetchBytes(1<<20, jetstream.FetchMaxWait(30*time.Second))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				for range msgs.Messages() {
+					t.Fatalf("Unexpected message")
+				}
+				if !errors.Is(msgs.Error(), jetstream.ErrMaxRequestExceeded) {
+					t.Fatalf("Expected error: %v; got: %v", jetstream.ErrMaxRequestExceeded, msgs.Error())
+				}
+			})
 		})
 	})
 }
@@ -2001,6 +2091,254 @@ func TestPullConsumerMessages(t *testing.T) {
 			it.Stop()
 		})
 	})
+
+	t.Run("defaults are capped at consumer request limits", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 20*time.Second)
+			_, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{MaxRequestBatch: 5, MaxRequestExpires: 5 * time.Second}, 20)
+			sent := pullRequests(t, nc, "foo")
+
+			it, err := c.Messages()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer it.Stop()
+
+			for range 20 {
+				msg, err := it.Next(jetstream.NextMaxWait(5 * time.Second))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				msg.Ack()
+			}
+			want := pullRequestPayload{Batch: 5, Expires: 5 * time.Second, Heartbeat: 2500 * time.Millisecond}
+			if got := waitForPullRequest(t, sent, 0); got != want {
+				t.Fatalf("Unexpected pull request; want %+v; got %+v", want, got)
+			}
+		})
+	})
+
+	t.Run("explicit options over the limit are retried until it is raised", func(t *testing.T) {
+		// a short NextMaxWait must not prevent the retry
+		for _, wait := range []time.Duration{5 * time.Second, 200 * time.Millisecond} {
+			t.Run(fmt.Sprintf("next max wait %v", wait), func(t *testing.T) {
+				withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+					ctx := newTesterCtx(t, 20*time.Second)
+					s, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{MaxRequestBatch: 5}, 5)
+					sent := pullRequests(t, nc, "foo")
+
+					it, err := c.Messages(jetstream.PullMaxMessages(10), jetstream.PullExpiry(time.Second), jetstream.PullHeartbeat(500*time.Millisecond))
+					if err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+					defer it.Stop()
+
+					start := time.Now()
+					var rejected int
+					for rejected < 3 {
+						if time.Since(start) > 5*time.Second {
+							t.Fatalf("Received %d errors", rejected)
+						}
+						msg, err := it.Next(jetstream.NextMaxWait(wait))
+						switch {
+						case errors.Is(err, jetstream.ErrMaxRequestExceeded):
+							rejected++
+						case errors.Is(err, nats.ErrTimeout):
+						default:
+							t.Fatalf("Expected error: %v; got message: %v, error: %v", jetstream.ErrMaxRequestExceeded, msg, err)
+						}
+					}
+					// the pull is retried every 2x heartbeat
+					if elapsed := time.Since(start); elapsed < 1500*time.Millisecond {
+						t.Fatalf("Retried too fast: %v", elapsed)
+					}
+					if n := len(sent()); n > 4 {
+						t.Fatalf("Too many pull requests: %d", n)
+					}
+
+					if _, err := s.UpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "cons", AckPolicy: jetstream.AckExplicitPolicy}); err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+					start = time.Now()
+					for received := 0; received < 5; {
+						if time.Since(start) > 5*time.Second {
+							t.Fatalf("Received %d of 5 messages", received)
+						}
+						msg, err := it.Next(jetstream.NextMaxWait(wait))
+						switch {
+						case err == nil:
+							msg.Ack()
+							received++
+						// a rejection sent before the update may still be queued
+						case errors.Is(err, jetstream.ErrMaxRequestExceeded), errors.Is(err, nats.ErrTimeout):
+						default:
+							t.Fatalf("Unexpected error: %v", err)
+						}
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("max bytes with low max request batch", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 20*time.Second)
+			_, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{MaxRequestBatch: 5}, 50)
+			var dropped atomic.Int32
+			nc.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+				if errors.Is(err, nats.ErrSlowConsumer) {
+					dropped.Add(1)
+				}
+			})
+
+			it, err := c.Messages(jetstream.PullMaxBytes(1 << 20))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer it.Stop()
+
+			for i := range 50 {
+				msg, err := it.Next(jetstream.NextMaxWait(5 * time.Second))
+				if err != nil {
+					t.Fatalf("Unexpected error after %d messages: %v", i, err)
+				}
+				msg.Ack()
+				time.Sleep(10 * time.Millisecond)
+			}
+			if n := dropped.Load(); n != 0 {
+				t.Fatalf("Messages were dropped by a slow consumer %d times", n)
+			}
+		})
+	})
+
+	t.Run("rejected pull is not retried while messages are buffered", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 20*time.Second)
+			s, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{}, 6)
+			var dropped atomic.Int32
+			nc.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+				if errors.Is(err, nats.ErrSlowConsumer) {
+					dropped.Add(1)
+				}
+			})
+			publish := func(n int) {
+				t.Helper()
+				for range n {
+					if _, err := js.Publish(ctx, "FOO.1", []byte("msg")); err != nil {
+						t.Fatalf("Unexpected error during publish: %s", err)
+					}
+				}
+			}
+			setMaxRequestBatch := func(n int) {
+				t.Helper()
+				if _, err := s.UpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "cons", AckPolicy: jetstream.AckExplicitPolicy, MaxRequestBatch: n}); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+			}
+
+			it, err := c.Messages(jetstream.PullMaxMessages(10), jetstream.PullHeartbeat(500*time.Millisecond), jetstream.PullExpiry(10*time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer it.Stop()
+			next := func() {
+				t.Helper()
+				msg, err := it.Next(jetstream.NextMaxWait(5 * time.Second))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				msg.Ack()
+			}
+
+			for range 6 {
+				next()
+			}
+			// the refill for the 6 messages read is rejected
+			setMaxRequestBatch(5)
+			if _, err := it.Next(jetstream.NextMaxWait(5 * time.Second)); !errors.Is(err, jetstream.ErrMaxRequestExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", jetstream.ErrMaxRequestExceeded, err)
+			}
+			// the first pull delivers the rest while nothing is read
+			publish(4)
+			time.Sleep(1500 * time.Millisecond)
+			setMaxRequestBatch(10)
+			publish(20)
+
+			for range 24 {
+				time.Sleep(20 * time.Millisecond)
+				next()
+			}
+			if n := dropped.Load(); n != 0 {
+				t.Fatalf("Messages were dropped by a slow consumer %d times", n)
+			}
+		})
+	})
+}
+
+// pullRequests records the pull requests sent for any consumer of the stream.
+func pullRequests(t *testing.T, nc *nats.Conn, stream string) func() []pullRequestPayload {
+	t.Helper()
+	var mu sync.Mutex
+	var reqs []pullRequestPayload
+	_, err := nc.Subscribe("$JS.API.CONSUMER.MSG.NEXT."+stream+".*", func(m *nats.Msg) {
+		var req pullRequestPayload
+		if err := json.Unmarshal(m.Data, &req); err != nil {
+			t.Errorf("Unexpected error: %v", err)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		reqs = append(reqs, req)
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	return func() []pullRequestPayload {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(reqs)
+	}
+}
+
+// waitForPullRequest returns the i-th recorded pull request. The recording
+// subscription may lag behind the messages the request delivers.
+func waitForPullRequest(t *testing.T, sent func() []pullRequestPayload, i int) pullRequestPayload {
+	t.Helper()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if n := len(sent()); n <= i {
+			return fmt.Errorf("recorded %d pull requests", n)
+		}
+		return nil
+	})
+	return sent()[i]
+}
+
+type pullRequestPayload struct {
+	Batch     int           `json:"batch"`
+	Expires   time.Duration `json:"expires"`
+	Heartbeat time.Duration `json:"idle_heartbeat"`
+}
+
+// limitedConsumer creates a stream holding numMsgs messages and a consumer on
+// it with the given request limits.
+func limitedConsumer(t *testing.T, ctx context.Context, js jetstream.JetStream, cfg jetstream.ConsumerConfig, numMsgs int) (jetstream.Stream, jetstream.Consumer) {
+	t.Helper()
+	s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	cfg.Durable = "cons"
+	cfg.AckPolicy = jetstream.AckExplicitPolicy
+	c, err := s.CreateOrUpdateConsumer(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	for range numMsgs {
+		if _, err := js.Publish(ctx, "FOO.1", []byte("msg")); err != nil {
+			t.Fatalf("Unexpected error during publish: %s", err)
+		}
+	}
+	return s, c
 }
 
 func TestPullConsumerConsume(t *testing.T) {
@@ -2974,6 +3312,93 @@ func TestPullConsumerConsume(t *testing.T) {
 			}, jetstream.PullHeartbeat(20*time.Second))
 			if !errors.Is(err, jetstream.ErrInvalidOption) {
 				t.Fatalf("Expected error: %v; got: %v", jetstream.ErrInvalidOption, err)
+			}
+		})
+	})
+
+	t.Run("defaults are capped at consumer request limits", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 20*time.Second)
+			_, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{MaxRequestBatch: 5, MaxRequestExpires: 5 * time.Second}, 20)
+			sent := pullRequests(t, nc, "foo")
+
+			msgs := make(chan jetstream.Msg, 20)
+			errs := make(chan error, 100)
+			cc, err := c.Consume(func(msg jetstream.Msg) {
+				msg.Ack()
+				msgs <- msg
+			}, jetstream.PullHeartbeat(10*time.Second), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+				errs <- err
+			}))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer cc.Stop()
+
+			for i := range 20 {
+				select {
+				case <-msgs:
+				case err := <-errs:
+					t.Fatalf("Unexpected error: %v", err)
+				case <-time.After(5 * time.Second):
+					t.Fatalf("Received %d of 20 messages", i)
+				}
+			}
+			want := pullRequestPayload{Batch: 5, Expires: 5 * time.Second, Heartbeat: 2500 * time.Millisecond}
+			if got := waitForPullRequest(t, sent, 0); got != want {
+				t.Fatalf("Unexpected pull request; want %+v; got %+v", want, got)
+			}
+		})
+	})
+
+	t.Run("explicit options over the limit are retried until it is raised", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 20*time.Second)
+			s, c := limitedConsumer(t, ctx, js, jetstream.ConsumerConfig{MaxRequestBatch: 5}, 5)
+			sent := pullRequests(t, nc, "foo")
+
+			msgs := make(chan jetstream.Msg, 5)
+			errs := make(chan error, 100)
+			cc, err := c.Consume(func(msg jetstream.Msg) {
+				msg.Ack()
+				msgs <- msg
+			}, jetstream.PullMaxMessages(10), jetstream.PullExpiry(time.Second), jetstream.PullHeartbeat(500*time.Millisecond),
+				jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+					errs <- err
+				}))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer cc.Stop()
+
+			start := time.Now()
+			for range 3 {
+				select {
+				case err := <-errs:
+					if !errors.Is(err, jetstream.ErrMaxRequestExceeded) {
+						t.Fatalf("Expected error: %v; got: %v", jetstream.ErrMaxRequestExceeded, err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("Timeout waiting for error")
+				}
+			}
+			// the pull is retried every 2x heartbeat
+			if elapsed := time.Since(start); elapsed < 1500*time.Millisecond {
+				t.Fatalf("Retried too fast: %v", elapsed)
+			}
+			if n := len(sent()); n > 4 {
+				t.Fatalf("Too many pull requests: %d", n)
+			}
+
+			if _, err := s.UpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "cons", AckPolicy: jetstream.AckExplicitPolicy}); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			for i := range 5 {
+				select {
+				case <-msgs:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("Received %d of 5 messages", i)
+				}
 			}
 		})
 	})

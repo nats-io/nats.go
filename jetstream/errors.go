@@ -295,6 +295,11 @@ var (
 	// on a pull request.
 	ErrMaxBytesExceeded JetStreamError = &jsError{message: "message size exceeds max bytes"}
 
+	// ErrMaxRequestExceeded is returned when a pull request exceeds one of the
+	// consumer's limits: MaxRequestBatch, MaxRequestExpires or
+	// MaxRequestMaxBytes.
+	ErrMaxRequestExceeded JetStreamError = &jsError{message: "pull request exceeds consumer limit"}
+
 	// ErrBatchCompleted is returned when a fetch request sent the whole batch,
 	// but there are still bytes left. This is applicable only when MaxBytes is
 	// set on a pull request.

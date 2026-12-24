@@ -2688,6 +2688,46 @@ func TestOrderedConsumerHeartbeat(t *testing.T) {
 	})
 }
 
+// The server applies its max_request_batch limit to the consumers which set
+// none, so to the ones an ordered consumer creates.
+func TestOrderedConsumerMaxRequestBatchLimit(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 20*time.Second)
+		s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := js.Publish(ctx, "FOO.1", []byte("msg")); err != nil {
+			t.Fatalf("Unexpected error during publish: %s", err)
+		}
+		var created atomic.Int32
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.CREATE.foo.>", func(*nats.Msg) {
+			created.Add(1)
+		}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		c, err := s.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		it, err := c.Messages(jetstream.PullMaxMessages(10), jetstream.PullExpiry(time.Second))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer it.Stop()
+
+		for range 2 {
+			_, err := it.Next(jetstream.NextMaxWait(5 * time.Second))
+			if !errors.Is(err, jetstream.ErrMaxRequestExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", jetstream.ErrMaxRequestExceeded, err)
+			}
+		}
+		if n := created.Load(); n != 1 {
+			t.Fatalf("Expected 1 consumer to be created; got %d", n)
+		}
+	}, testservice.WithJetStream("limits {max_request_batch: 5}"))
+}
+
 func TestOrderedConsumerFailedStartDoesNotBrickConsumer(t *testing.T) {
 	t.Run("consume option failure", func(t *testing.T) {
 		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
