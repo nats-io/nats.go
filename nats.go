@@ -5530,18 +5530,20 @@ func (nc *Conn) removeSub(s *Subscription) {
 		}
 	}
 
+	var done func(string)
 	if s.typ != AsyncSubscription {
-		done := s.pDone
+		done = s.pDone
 		s.pDoneMissed = done == nil
-		if done != nil {
-			done(s.Subject)
-		}
 	}
 	// Mark as invalid
 	s.closed = true
 	s.changeSubStatus(SubscriptionClosed)
 	if s.pCond != nil {
 		s.pCond.Broadcast()
+	}
+	if done != nil {
+		subj := s.Subject
+		nc.ach.push(func() { done(subj) })
 	}
 }
 
@@ -6566,9 +6568,10 @@ func (nc *Conn) close(status Status, doCBs bool, err error) {
 
 		s.mu.Unlock()
 
-		// Call the closed handler outside the lock to avoid potential deadlocks
+		// Call the closed handler outside the locks to avoid deadlocks
 		if done != nil {
-			done(s.Subject)
+			subj := s.Subject
+			nc.ach.push(func() { done(subj) })
 		}
 	}
 	nc.subs = nil
