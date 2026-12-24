@@ -608,7 +608,8 @@ func FetchMaxWait(timeout time.Duration) FetchOpt {
 // Heartbeat value has to be lower than FetchMaxWait / 2.
 //
 // If not provided, heartbeat will is set to 5s for requests with FetchMaxWait > 10s
-// and disabled otherwise.
+// and disabled otherwise. A heartbeat longer than half of a default expiry
+// capped by the consumer's MaxRequestExpires is lowered to fit it.
 func FetchHeartbeat(hb time.Duration) FetchOpt {
 	return func(req *pullRequest) error {
 		if hb <= 0 {
