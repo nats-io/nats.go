@@ -69,5 +69,9 @@ func (m *Map[K, V]) CompareAndDelete(key K, value V) bool {
 
 func (m *Map[K, V]) Swap(key K, value V) (V, bool) {
 	previous, loaded := m.m.Swap(key, value)
-	return previous.(V), loaded
+	if !loaded {
+		var empty V
+		return empty, false
+	}
+	return previous.(V), true
 }

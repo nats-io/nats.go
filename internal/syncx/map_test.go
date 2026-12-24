@@ -149,4 +149,14 @@ func TestMapSwap(t *testing.T) {
 	if v != "uno" {
 		t.Errorf("Load(1) after Swap = %v; want 'uno'", v)
 	}
+
+	// Test that Swap on a missing key returns the zero value without panicking.
+	v, loaded = m.Swap(2, "two")
+	if loaded || v != "" {
+		t.Errorf("Swap(2, 'two') = %v, %v; want '', false", v, loaded)
+	}
+	v, loaded = m.Load(2)
+	if !loaded || v != "two" {
+		t.Errorf("Load(2) after Swap(2, 'two') = %v, %v; want 'two', true", v, loaded)
+	}
 }
