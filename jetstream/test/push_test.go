@@ -579,3 +579,82 @@ func TestPushConsumerMessageWithStatusHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestPushConsumerFlowControlStalled(t *testing.T) {
+	// If a flow control request is not answered, e.g. because the consumer
+	// was stopped with the request still in its buffer, the server stops
+	// delivering and puts the reply subject in the "Nats-Consumer-Stalled"
+	// header of idle heartbeats. The next Consume must reply to it.
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 20*time.Second)
+		s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		const numMsgs = 64
+		payload := make([]byte, 64*1024)
+		for range numMsgs {
+			if _, err := js.Publish(ctx, "FOO", payload); err != nil {
+				t.Fatalf("Unexpected error during publish: %v", err)
+			}
+		}
+		c, err := s.CreatePushConsumer(ctx, jetstream.ConsumerConfig{
+			Durable:        "cons",
+			DeliverSubject: nats.NewInbox(),
+			AckPolicy:      jetstream.AckNonePolicy,
+			FlowControl:    true,
+			IdleHeartbeat:  200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		// Block the handler until the server has sent a flow control request,
+		// then stop, so that the request is never answered.
+		fcRequest := make(chan struct{})
+		var once sync.Once
+		sub, err := nc.Subscribe(c.CachedInfo().Config.DeliverSubject, func(msg *nats.Msg) {
+			if msg.Header.Get("Description") == "FlowControl Request" {
+				once.Do(func() { close(fcRequest) })
+			}
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		stopped := make(chan struct{})
+		cc, err := c.Consume(func(jetstream.Msg) { <-stopped })
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		select {
+		case <-fcRequest:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Timed out waiting for a flow control request")
+		}
+		cc.Stop()
+		close(stopped)
+		if err := sub.Unsubscribe(); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		c, err = s.PushConsumer(ctx, "cons")
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		done := make(chan struct{})
+		cc, err = c.Consume(func(msg jetstream.Msg) {
+			if meta, err := msg.Metadata(); err == nil && meta.Sequence.Stream == numMsgs {
+				close(done)
+			}
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer cc.Stop()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Timed out waiting for the last message")
+		}
+	})
+}
