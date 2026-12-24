@@ -185,6 +185,11 @@ func (s *pushSubscription) handleStatusMsg(msg *nats.Msg, status, description st
 	}
 	switch strings.ToLower(description) {
 	case idleHeartbeatDescr:
+		// If a flow control request was missed, the server is stalled
+		// waiting for the reply and names its subject in the heartbeat.
+		if fcReply := msg.Header.Get("Nats-Consumer-Stalled"); fcReply != "" {
+			return s.conn.Publish(fcReply, nil)
+		}
 		return nil
 	case fcRequestDescr:
 		if err := msg.Respond(nil); err != nil {
