@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2063,6 +2064,48 @@ func TestKeyValueCreate(t *testing.T) {
 		if kerr.APIError().ErrorCode != 10071 {
 			t.Fatalf("Unexpected error code, got: %v", kerr.APIError().ErrorCode)
 		}
+	})
+
+	t.Run("deleted key conflict on replicated bucket", func(t *testing.T) {
+		withJSCluster(t, 3, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream, _ *testservice.Instance) {
+			ctx := newTesterCtx(t, 30*time.Second)
+			kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "TEST_R3", Replicas: 3})
+			if err != nil {
+				t.Fatalf("Error creating kv: %v", err)
+			}
+
+			for range 10 {
+				if _, err := kv.Create(ctx, "key", []byte("init")); err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
+					t.Fatalf("initial Create: %v", err)
+				}
+				if err := kv.Delete(ctx, "key"); err != nil {
+					t.Fatalf("Delete: %v", err)
+				}
+
+				const workers = 10
+				start := make(chan struct{})
+				errs := make(chan error, workers)
+				var wg sync.WaitGroup
+				for range workers {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						_, err := kv.Create(ctx, "key", []byte("1"))
+						errs <- err
+					}()
+				}
+				close(start)
+				wg.Wait()
+				close(errs)
+
+				for err := range errs {
+					if err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
+						t.Fatalf("expected ErrKeyExists, got: %v", err)
+					}
+				}
+			}
+		})
 	})
 }
 

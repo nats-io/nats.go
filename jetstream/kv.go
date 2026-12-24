@@ -1104,22 +1104,24 @@ func (kv *kvs) Create(ctx context.Context, key string, value []byte, opts ...KVC
 		return v, nil
 	}
 
-	if e, err := kv.get(ctx, key, kvLatestRevision); errors.Is(err, ErrKeyDeleted) {
-		return kv.updateRevision(ctx, key, value, e.Revision(), o.ttl)
+	// A wrong-last-sequence response means the key either has a delete marker
+	// or already exists.
+	if !isWrongLastSeqErr(err) {
+		return 0, err
 	}
-
-	// A wrong-last-sequence response means the key already exists.
-	if isWrongLastSeqErr(err) {
-		// 10071 matches ErrKeyExists via its code and keeps its original
-		// message; 10164 (replicated streams) must wrap ErrKeyExists explicitly.
-		if errors.Is(err, ErrKeyExists) {
-			jserr := ErrKeyExists.(*jsError)
-			return 0, fmt.Errorf("%w: %s", err, jserr.message)
+	if e, getErr := kv.get(ctx, key, kvLatestRevision); errors.Is(getErr, ErrKeyDeleted) {
+		if v, err = kv.updateRevision(ctx, key, value, e.Revision(), o.ttl); err == nil || !isWrongLastSeqErr(err) {
+			return v, err
 		}
-		return 0, fmt.Errorf("%w: %w", err, ErrKeyExists)
 	}
 
-	return 0, err
+	// 10071 matches ErrKeyExists via its code and keeps its original
+	// message; 10164 (replicated streams) must wrap ErrKeyExists explicitly.
+	if errors.Is(err, ErrKeyExists) {
+		jserr := ErrKeyExists.(*jsError)
+		return 0, fmt.Errorf("%w: %s", err, jserr.message)
+	}
+	return 0, fmt.Errorf("%w: %w", err, ErrKeyExists)
 }
 
 // isWrongLastSeqErr reports whether err is a "wrong last sequence" API error.
