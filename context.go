@@ -149,18 +149,28 @@ func (s *Subscription) nextMsgWithContext(ctx context.Context, pullSubInternal, 
 		}
 	}
 
-	select {
-	case msg, ok = <-mch:
-		if !ok {
-			return nil, s.getNextMsgErr()
-		}
-		if err := s.processNextMsgDelivered(msg); err != nil {
+	if s.errCh != nil {
+		select {
+		case msg, ok = <-mch:
+		case err := <-s.errCh:
 			return nil, err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	} else {
+		select {
+		case msg, ok = <-mch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 
+	if !ok {
+		return nil, s.getNextMsgErr()
+	}
+	if err := s.processNextMsgDelivered(msg); err != nil {
+		return nil, err
+	}
 	return msg, nil
 }
 

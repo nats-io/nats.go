@@ -604,8 +604,8 @@ type Options struct {
 	// SkipHostLookup skips the DNS lookup for the server hostname.
 	SkipHostLookup bool
 
-	// PermissionErrOnSubscribe - if set to true, the client will return ErrPermissionViolation
-	// from SubscribeSync if the server returns a permissions error for a subscription.
+	// PermissionErrOnSubscribe makes synchronous reads report ErrPermissionViolation
+	// when the server denies a subscription created by SubscribeSync or QueueSubscribeSync.
 	// Defaults to false.
 	PermissionErrOnSubscribe bool
 
@@ -1804,6 +1804,9 @@ func SkipHostLookup() Option {
 	}
 }
 
+// PermissionErrOnSubscribe controls whether NextMsg, NextMsgWithContext, Msgs,
+// and MsgsTimeout report ErrPermissionViolation when the server denies a
+// subscription created by SubscribeSync or QueueSubscribeSync.
 func PermissionErrOnSubscribe(enabled bool) Option {
 	return func(o *Options) error {
 		o.PermissionErrOnSubscribe = enabled
@@ -6441,9 +6444,15 @@ func (nc *Conn) resendSubscriptions() {
 			s.mu.Unlock()
 			continue
 		}
-		// when resending subscriptions, the permissions error should be cleared
-		// since the user may have fixed the permissions issue
-		s.permissionsErr = nil
+		// Permissions may have changed. A read can return the stored error
+		// without consuming its notification, so clear both on reconnect.
+		if s.permissionsErr != nil {
+			s.permissionsErr = nil
+			select {
+			case <-s.errCh:
+			default:
+			}
+		}
 		if s.max > 0 {
 			if s.delivered < s.max {
 				adjustedMax = s.max - s.delivered

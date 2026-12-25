@@ -14,6 +14,7 @@
 package test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -2052,4 +2053,64 @@ func TestSubscribeSyncPermissionError(t *testing.T) {
 			t.Fatalf("Expected timeout error, got %v", err)
 		}
 	})
+
+	for _, test := range []struct {
+		name    string
+		queue   bool
+		enabled bool
+	}{
+		{"SubscribeSync/enabled", false, true},
+		{"SubscribeSync/disabled", false, false},
+		{"QueueSubscribeSync/enabled", true, true},
+		{"QueueSubscribeSync/disabled", true, false},
+	} {
+		t.Run("NextMsgWithContext/"+test.name, func(t *testing.T) {
+			nc := dialInstance(t, inst, nats.UserInfo("test", "test"),
+				nats.PermissionErrOnSubscribe(test.enabled),
+				nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}))
+			var sub *nats.Subscription
+			var err error
+			if test.queue {
+				sub, err = nc.QueueSubscribeSync("foo", "q")
+			} else {
+				sub, err = nc.SubscribeSync("foo")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !test.enabled {
+				// Ensure the server denied the subscription before testing the timeout.
+				if err := nc.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				if err := nc.LastError(); !errors.Is(err, nats.ErrPermissionViolation) {
+					t.Fatalf("LastError returned %v, want %v", err, nats.ErrPermissionViolation)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				if _, err := sub.NextMsgWithContext(ctx); err != context.DeadlineExceeded {
+					t.Fatalf("NextMsgWithContext returned %v, want %v", err, context.DeadlineExceeded)
+				}
+				return
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			_, err = sub.NextMsgWithContext(ctx)
+			cancel()
+			if !errors.Is(err, nats.ErrPermissionViolation) {
+				t.Fatalf("NextMsgWithContext returned %v, want %v", err, nats.ErrPermissionViolation)
+			}
+			// The permission error persists, but an already canceled context takes precedence.
+			if _, err := sub.NextMsgWithContext(ctx); err != context.Canceled {
+				t.Fatalf("NextMsgWithContext returned %v, want %v", err, context.Canceled)
+			}
+			// Bound the wait if the read without a deadline regresses.
+			timer := time.AfterFunc(time.Second, nc.Close)
+			defer timer.Stop()
+			if _, err := sub.NextMsgWithContext(context.Background()); !errors.Is(err, nats.ErrPermissionViolation) {
+				t.Fatalf("NextMsgWithContext returned %v, want %v", err, nats.ErrPermissionViolation)
+			}
+		})
+	}
 }
