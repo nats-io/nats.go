@@ -91,6 +91,8 @@ type ObjectStore interface {
 	Watch(opts ...WatchOpt) (ObjectWatcher, error)
 
 	// List will list all the objects in this store.
+	// If the listing is interrupted, it returns the context error or
+	// ErrObjectWatcherClosed, with no objects.
 	List(opts ...ListObjectsOpt) ([]*ObjectInfo, error)
 
 	// Status retrieves run-time status about the backing store of the bucket.
@@ -127,6 +129,7 @@ var (
 	ErrDigestMismatch       = errors.New("nats: received a corrupt object, digests do not match")
 	ErrInvalidDigestFormat  = errors.New("nats: object digest hash has invalid format")
 	ErrNoObjectsFound       = errors.New("nats: no objects found")
+	ErrObjectWatcherClosed  = errors.New("nats: object watcher closed before listing completed")
 	ErrObjectAlreadyExists  = errors.New("nats: an object already exists with that name")
 	ErrNameRequired         = errors.New("nats: name is required")
 	ErrNeeds262             = errors.New("nats: object-store requires at least server version 2.6.2")
@@ -1211,7 +1214,10 @@ func (obs *obs) List(opts ...ListObjectsOpt) ([]*ObjectInfo, error) {
 Updates:
 	for {
 		select {
-		case entry := <-updates:
+		case entry, ok := <-updates:
+			if !ok {
+				return nil, ErrObjectWatcherClosed
+			}
 			if entry == nil {
 				break Updates
 			}

@@ -16,6 +16,7 @@
 package test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
@@ -521,6 +522,143 @@ func TestJetStreamOrderedConsumerSIDRace(t *testing.T) {
 		// test would not be exercising the reset path at all.
 		if n := dropped.Load(); n == 0 {
 			t.Fatalf("Expected the filter to drop messages, got %d", n)
+		}
+	})
+}
+
+// interruptBeforeMarker drops the last initial value delivered on subject, which
+// leaves the watcher with entries but without the initial-values marker, and then
+// calls interrupt. The returned channel reports whether interrupt was called.
+func interruptBeforeMarker(nc *nats.Conn, subject string, interrupt func()) <-chan bool {
+	last := make(chan struct{}, 1)
+	nc.AddMsgFilter(subject, func(m *nats.Msg) *nats.Msg {
+		meta, err := m.Metadata()
+		if err == nil && meta.NumPending == 0 {
+			select {
+			case last <- struct{}{}:
+			default:
+			}
+			return nil
+		}
+		return m
+	})
+
+	interrupted := make(chan bool, 1)
+	go func() {
+		timeout := time.After(3 * time.Second)
+		select {
+		case <-last:
+		case <-timeout:
+			interrupted <- false
+			return
+		}
+		// Once the callbacks have run, the watcher is set up and has
+		// delivered its earlier entries.
+		delivered := make(chan struct{})
+		if err := nc.Barrier(func() { close(delivered) }); err != nil {
+			interrupted <- false
+			return
+		}
+		select {
+		case <-delivered:
+		case <-timeout:
+			interrupted <- false
+			return
+		}
+		interrupted <- true
+		interrupt()
+	}()
+	return interrupted
+}
+
+func TestKeyValueSnapshotInterrupted(t *testing.T) {
+	for _, operation := range []string{"Keys", "History", "PurgeDeletes"} {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"canceled", context.Canceled},
+			{"deadline", context.DeadlineExceeded},
+			{"connection closed", nats.ErrKeyWatcherClosed},
+		} {
+			t.Run(operation+"/"+tc.name, func(t *testing.T) {
+				withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+					js, err := nc.JetStream()
+					expectOk(t, err)
+					kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "SNAPSHOT", History: 3})
+					expectOk(t, err)
+					for _, key := range []string{"first", "second", "last", "last", "last"} {
+						_, err := kv.PutString(key, "value")
+						expectOk(t, err)
+					}
+					if operation == "PurgeDeletes" {
+						expectOk(t, kv.Delete("last"))
+					}
+
+					timeout := 4 * time.Second
+					if tc.err == context.DeadlineExceeded {
+						timeout = time.Second
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), timeout)
+					defer cancel()
+					interrupted := interruptBeforeMarker(nc, "$KV.SNAPSHOT.last", func() {
+						switch tc.err {
+						case context.Canceled:
+							cancel()
+						case nats.ErrKeyWatcherClosed:
+							nc.Close()
+						}
+					})
+
+					switch operation {
+					case "Keys":
+						keys, err := kv.Keys(nats.Context(ctx))
+						expectErr(t, err, tc.err)
+						if keys != nil {
+							t.Fatalf("Keys returned partial results: %v", keys)
+						}
+					case "History":
+						entries, err := kv.History("last", nats.Context(ctx))
+						expectErr(t, err, tc.err)
+						if entries != nil {
+							t.Fatalf("History returned %d entries for an interrupted snapshot", len(entries))
+						}
+					case "PurgeDeletes":
+						err := kv.PurgeDeletes(nats.DeleteMarkersOlderThan(-1), nats.Context(ctx))
+						expectErr(t, err, tc.err)
+					}
+					if !<-interrupted {
+						t.Fatal("Watcher did not receive the initial entries before interruption")
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestObjectListInterrupted(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		expectOk(t, err)
+		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "SNAPSHOT"})
+		expectOk(t, err)
+		// Store more objects than the watcher's channel can hold, so that the
+		// interruption has to wait until List is reading from it.
+		for i := range 40 {
+			_, err = obs.PutString(fmt.Sprintf("object-%d", i), "value")
+			expectOk(t, err)
+		}
+
+		meta := "$O.SNAPSHOT.M." + base64.URLEncoding.EncodeToString([]byte("object-39"))
+		interrupted := interruptBeforeMarker(nc, meta, nc.Close)
+
+		objs, err := obs.List()
+		expectErr(t, err, nats.ErrObjectWatcherClosed)
+		if objs != nil {
+			t.Fatalf("List returned %d objects for an interrupted listing", len(objs))
+		}
+		if !<-interrupted {
+			t.Fatal("Watcher did not receive the initial entries before interruption")
 		}
 	})
 }
