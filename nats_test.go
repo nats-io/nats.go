@@ -43,6 +43,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nats-io/nkeys"
@@ -597,6 +598,55 @@ func TestParserErr(t *testing.T) {
 	if err != nil || c.ps.state != OP_START {
 		t.Fatalf("Unexpected: %d : %v\n", c.ps.state, err)
 	}
+}
+
+func TestNextMsgWithContextPermissionError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nc := &Conn{
+			Opts: Options{PermissionErrOnSubscribe: true},
+			subs: make(map[int64]*Subscription),
+			bw:   &natsWriter{w: io.Discard},
+			ps:   &parseState{},
+		}
+		sub, err := nc.SubscribeSync("foo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle, err := nc.SubscribeSync("foo")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := sub.NextMsgWithContext(ctx)
+			result <- err
+		}()
+
+		// Deliver the server error only after the reader has validated the
+		// subscription and blocked waiting for a message.
+		synctest.Wait()
+		if err := nc.parse([]byte("-ERR 'Permissions Violation for Subscription to \"foo\"'\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; !errors.Is(err, ErrPermissionViolation) {
+			t.Fatalf("NextMsgWithContext returned %v, want %v", err, ErrPermissionViolation)
+		}
+
+		// The idle subscription reports the same denial during validation,
+		// leaving its notification unread. It must not survive a reconnect.
+		if _, err := idle.NextMsgWithContext(ctx); !errors.Is(err, ErrPermissionViolation) {
+			t.Fatalf("NextMsgWithContext returned %v, want %v", err, ErrPermissionViolation)
+		}
+		nc.mu.Lock()
+		nc.resendSubscriptions()
+		nc.mu.Unlock()
+		if _, err := idle.NextMsgWithContext(ctx); err != context.DeadlineExceeded {
+			t.Fatalf("NextMsgWithContext after reconnect returned %v, want %v", err, context.DeadlineExceeded)
+		}
+	})
 }
 
 func TestParserOK(t *testing.T) {
