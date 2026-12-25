@@ -80,16 +80,22 @@ type KeyValue interface {
 	// Keys will return all keys, filtering out any duplicates.
 	// For large datasets, this can be memory-heavy as all keys are loaded
 	// into memory. Use ListKeys for a streaming alternative.
+	// If the listing is interrupted, it returns the context error or
+	// ErrKeyWatcherClosed, with no keys.
 	Keys(opts ...WatchOpt) ([]string, error)
 	// ListKeys will return all keys in a channel.
 	// Note: On buckets with a large number of keys and frequent writes,
 	// duplicate keys may be reported during listing.
 	ListKeys(opts ...WatchOpt) (KeyLister, error)
 	// History will return all historical values for the key.
+	// If the listing is interrupted, it returns the context error or
+	// ErrKeyWatcherClosed, with no entries.
 	History(key string, opts ...WatchOpt) ([]KeyValueEntry, error)
 	// Bucket returns the current bucket name.
 	Bucket() string
 	// PurgeDeletes will remove all current delete markers.
+	// If listing the markers is interrupted, it purges nothing and returns the
+	// context error or ErrKeyWatcherClosed.
 	PurgeDeletes(opts ...PurgeOpt) error
 	// Status retrieves the status and configuration of a bucket
 	Status() (KeyValueStatus, error)
@@ -357,6 +363,7 @@ var (
 	ErrHistoryToLarge         = errors.New("nats: history limited to a max of 64")
 	ErrNoKeysFound            = errors.New("nats: no keys found")
 	ErrKeyWatcherTimeout      = errors.New("nats: key watcher timed out waiting for initial keys")
+	ErrKeyWatcherClosed       = errors.New("nats: key watcher closed before snapshot completed")
 )
 
 var (
@@ -896,7 +903,6 @@ func (kv *kvs) PurgeDeletes(opts ...PurgeOpt) error {
 	if err != nil {
 		return err
 	}
-	defer watcher.Stop()
 
 	var limit time.Time
 	olderThan := o.dmthr
@@ -909,17 +915,14 @@ func (kv *kvs) PurgeDeletes(opts ...PurgeOpt) error {
 		limit = time.Now().Add(-olderThan)
 	}
 
-	var deleteMarkers []KeyValueEntry
-	for entry := range watcher.Updates() {
-		if entry == nil {
-			break
-		}
-		if op := entry.Operation(); op == KeyValueDelete || op == KeyValuePurge {
-			deleteMarkers = append(deleteMarkers, entry)
-		}
+	// This stops the watcher, so as we purge we do not have the system continually updating numPending.
+	deleteMarkers, err := collectKVSnapshot(watcher, func(entry KeyValueEntry) bool {
+		op := entry.Operation()
+		return op == KeyValueDelete || op == KeyValuePurge
+	})
+	if err != nil {
+		return err
 	}
-	// Stop watcher here so as we purge we do not have the system continually updating numPending.
-	watcher.Stop()
 
 	var (
 		pr StreamPurgeRequest
@@ -957,17 +960,16 @@ func (kv *kvs) Keys(opts ...WatchOpt) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer watcher.Stop()
-
-	var keys []string
-	for entry := range watcher.Updates() {
-		if entry == nil {
-			break
-		}
-		keys = append(keys, entry.Key())
+	entries, err := collectKVSnapshot(watcher, nil)
+	if err != nil {
+		return nil, err
 	}
-	if len(keys) == 0 {
+	if len(entries) == 0 {
 		return nil, ErrNoKeysFound
+	}
+	keys := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		keys = append(keys, entry.Key())
 	}
 	slices.Sort(keys)
 	return slices.Compact(keys), nil
@@ -1021,19 +1023,36 @@ func (kv *kvs) History(key string, opts ...WatchOpt) ([]KeyValueEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer watcher.Stop()
-
-	var entries []KeyValueEntry
-	for entry := range watcher.Updates() {
-		if entry == nil {
-			break
-		}
-		entries = append(entries, entry)
+	entries, err := collectKVSnapshot(watcher, nil)
+	if err != nil {
+		return nil, err
 	}
 	if len(entries) == 0 {
 		return nil, ErrKeyNotFound
 	}
 	return entries, nil
+}
+
+// collectKVSnapshot reads through the initial-values marker and always stops
+// the watcher. An interrupted snapshot must not return partial results.
+// If keep is not nil, only the entries it accepts are returned.
+func collectKVSnapshot(watcher KeyWatcher, keep func(KeyValueEntry) bool) ([]KeyValueEntry, error) {
+	defer watcher.Stop()
+	var entries []KeyValueEntry
+	for entry := range watcher.Updates() {
+		if entry == nil {
+			return entries, nil
+		}
+		if keep == nil || keep(entry) {
+			entries = append(entries, entry)
+		}
+	}
+	// The watcher closes the channel when its context is done or its
+	// subscription is closed.
+	if ctx := watcher.Context(); ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return nil, ErrKeyWatcherClosed
 }
 
 // Implementation for Watch
