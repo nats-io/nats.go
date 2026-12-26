@@ -1250,6 +1250,8 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		if w.initDoneTimer != nil {
 			w.initDoneTimer.Stop()
 		}
+		// The timer callback may already be waiting for w.mu.
+		w.initDone = true
 		close(w.updates)
 		close(w.errCh)
 	})

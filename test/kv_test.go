@@ -1988,6 +1988,37 @@ func TestKeyValueWatcherStopTimer(t *testing.T) {
 	})
 }
 
+func TestKeyValueWatcherStopWithPendingTimeout(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		const wait = 100 * time.Millisecond
+		js, err := nc.JetStream(nats.MaxWait(wait))
+		expectOk(t, err)
+		kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "TEST", Storage: nats.MemoryStorage})
+		expectOk(t, err)
+		for i := range 300 {
+			_, err := kv.PutString(strconv.Itoa(i), "value")
+			expectOk(t, err)
+		}
+
+		w, err := kv.WatchAll()
+		expectOk(t, err)
+		// Let the init timer fire while the update callback holds the watcher
+		// lock waiting for space in the updates channel.
+		checkFor(t, time.Second, time.Millisecond, func() error {
+			if len(w.Updates()) != cap(w.Updates()) {
+				return errors.New("watcher updates channel did not fill")
+			}
+			return nil
+		})
+		time.Sleep(2 * wait)
+
+		// Draining lets the closed handler race with the pending timer callback.
+		expectOk(t, w.Stop())
+		for range w.Updates() {
+		}
+	})
+}
+
 func TestKeyValueKeysDeduplicate(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
