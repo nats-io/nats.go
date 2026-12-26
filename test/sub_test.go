@@ -1721,6 +1721,49 @@ func TestSubscriptionEvents(t *testing.T) {
 		})
 	})
 
+	t.Run("closed event when connection is closed", func(t *testing.T) {
+		withServer(t, func(t *testing.T, nc *nats.Conn) {
+			asyncSub, err := nc.Subscribe("foo", func(_ *nats.Msg) {})
+			if err != nil {
+				t.Fatalf("Error subscribing: %v", err)
+			}
+			syncSub, err := nc.SubscribeSync("foo")
+			if err != nil {
+				t.Fatalf("Error subscribing: %v", err)
+			}
+			chanSub, err := nc.ChanSubscribe("foo", make(chan *nats.Msg, 1))
+			if err != nil {
+				t.Fatalf("Error subscribing: %v", err)
+			}
+			subs := []*nats.Subscription{asyncSub, syncSub, chanSub}
+
+			var statusChs []<-chan nats.SubStatus
+			for _, sub := range subs {
+				statusCh := sub.StatusChanged()
+				WaitOnChannel(t, statusCh, nats.SubscriptionActive)
+				statusChs = append(statusChs, statusCh)
+			}
+
+			nc.Close()
+
+			for i, sub := range subs {
+				// Both the existing channel and one created after
+				// the connection is closed get the status and are closed.
+				for _, statusCh := range []<-chan nats.SubStatus{statusChs[i], sub.StatusChanged()} {
+					WaitOnChannel(t, statusCh, nats.SubscriptionClosed)
+					select {
+					case _, ok := <-statusCh:
+						if ok {
+							t.Fatalf("StatusChanged() channel is not closed")
+						}
+					case <-time.After(1 * time.Second):
+						t.Fatalf("StatusChanged() channel exists and is blocking")
+					}
+				}
+			}
+		})
+	})
+
 	t.Run("return closed channel if subscription is closed", func(t *testing.T) {
 		withServer(t, func(t *testing.T, nc *nats.Conn) {
 			sub, err := nc.Subscribe("foo", func(_ *nats.Msg) {})
