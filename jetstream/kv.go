@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -504,12 +503,35 @@ const (
 	kvpurge            = "PURGE"
 )
 
-// Regex for valid keys and buckets.
+// Lookup tables for valid bucket and key characters.
 var (
-	validBucketRe    = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-	validKeyRe       = regexp.MustCompile(`^[-/_=\.a-zA-Z0-9]+$`)
-	validSearchKeyRe = regexp.MustCompile(`^[-/_=\.a-zA-Z0-9*]*[>]?$`)
+	validBucketChars = makeValidBucketChars()
+	validKeyChars    = makeValidKeyChars()
 )
+
+func makeValidBucketChars() [256]bool {
+	var t [256]bool
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = true
+	}
+	t['_'] = true
+	t['-'] = true
+	return t
+}
+
+func makeValidKeyChars() [256]bool {
+	t := makeValidBucketChars()
+	t['/'] = true
+	t['='] = true
+	t['.'] = true
+	return t
+}
 
 func (js *jetStream) KeyValue(ctx context.Context, bucket string) (KeyValue, error) {
 	if !bucketValid(bucket) {
@@ -925,29 +947,72 @@ func bucketValid(bucket string) bool {
 	if len(bucket) == 0 {
 		return false
 	}
-	return validBucketRe.MatchString(bucket)
+	for i := range len(bucket) {
+		if !validBucketChars[bucket[i]] {
+			return false
+		}
+	}
+	return true
 }
 
 func keyValid(key string) bool {
-	if len(key) == 0 || key[0] == '.' || key[len(key)-1] == '.' || strings.Contains(key, "..") {
+	n := len(key)
+	if n == 0 || key[0] == '.' || key[n-1] == '.' {
 		return false
 	}
-	return validKeyRe.MatchString(key)
+	prevDot := false
+	for i := range n {
+		b := key[i]
+		if !validKeyChars[b] {
+			return false
+		}
+		if b == '.' {
+			if prevDot {
+				return false
+			}
+			prevDot = true
+		} else {
+			prevDot = false
+		}
+	}
+	return true
 }
 
 func searchKeyValid(key string) bool {
-	if len(key) == 0 || key[0] == '.' || key[len(key)-1] == '.' || strings.Contains(key, "..") {
+	n := len(key)
+	if n == 0 || key[0] == '.' || key[n-1] == '.' {
 		return false
 	}
-	if !validSearchKeyRe.MatchString(key) {
-		return false
-	}
-	// Wildcards only work as whole tokens. In a token such as "foo*" or "foo>"
-	// they are literal characters, which keys can't contain, so nothing would match.
-	for _, token := range strings.Split(key, ".") {
-		if len(token) > 1 && strings.ContainsAny(token, "*>") {
-			return false
+	prevDot := false
+	for i := range n {
+		b := key[i]
+		if validKeyChars[b] {
+			if b == '.' {
+				if prevDot {
+					return false
+				}
+				prevDot = true
+			} else {
+				prevDot = false
+			}
+			continue
 		}
+		// Wildcards only work as whole tokens. In a token such as "foo*" or "foo>"
+		// they are literal characters, which keys can't contain, so nothing would match.
+		if b == '*' {
+			if (i > 0 && !prevDot) || (i+1 < n && key[i+1] != '.') {
+				return false
+			}
+			prevDot = false
+			continue
+		}
+		if b == '>' {
+			if i != n-1 || (i > 0 && !prevDot) {
+				return false
+			}
+			return true
+		}
+		return false
 	}
 	return true
 }

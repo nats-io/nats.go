@@ -552,7 +552,7 @@ func (js *jetStream) CreateOrUpdateObjectStore(ctx context.Context, cfg ObjectSt
 }
 
 func (js *jetStream) prepareObjectStoreConfig(cfg ObjectStoreConfig) (StreamConfig, error) {
-	if !validBucketRe.MatchString(cfg.Bucket) {
+	if !bucketValid(cfg.Bucket) {
 		return StreamConfig{}, ErrInvalidStoreName
 	}
 
@@ -596,7 +596,7 @@ func (js *jetStream) prepareObjectStoreConfig(cfg ObjectStoreConfig) (StreamConf
 
 // ObjectStore will look up and bind to an existing object store instance.
 func (js *jetStream) ObjectStore(ctx context.Context, bucket string) (ObjectStore, error) {
-	if !validBucketRe.MatchString(bucket) {
+	if !bucketValid(bucket) {
 		return nil, ErrInvalidStoreName
 	}
 
@@ -617,7 +617,7 @@ func (js *jetStream) ObjectStore(ctx context.Context, bucket string) (ObjectStor
 
 // DeleteObjectStore will delete the underlying stream for the named object.
 func (js *jetStream) DeleteObjectStore(ctx context.Context, bucket string) error {
-	if !validBucketRe.MatchString(bucket) {
+	if !bucketValid(bucket) {
 		return ErrInvalidStoreName
 	}
 	stream := fmt.Sprintf(objNameTmpl, bucket)
