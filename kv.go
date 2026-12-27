@@ -974,8 +974,10 @@ func (kv *kvs) Keys(opts ...WatchOpt) ([]string, error) {
 }
 
 type keyLister struct {
-	watcher KeyWatcher
-	keys    chan string
+	watcher  KeyWatcher
+	keys     chan string
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 // ListKeys will return all keys.
@@ -987,16 +989,25 @@ func (kv *kvs) ListKeys(opts ...WatchOpt) (KeyLister, error) {
 	if err != nil {
 		return nil, err
 	}
-	kl := &keyLister{watcher: watcher, keys: make(chan string, 256)}
+	kl := &keyLister{watcher: watcher, keys: make(chan string, 256), stop: make(chan struct{})}
 
 	go func() {
 		defer close(kl.keys)
 		defer watcher.Stop()
-		for entry := range watcher.Updates() {
-			if entry == nil {
+		for {
+			select {
+			case entry := <-watcher.Updates():
+				if entry == nil {
+					return
+				}
+				select {
+				case kl.keys <- entry.Key():
+				case <-kl.stop:
+					return
+				}
+			case <-kl.stop:
 				return
 			}
-			kl.keys <- entry.Key()
 		}
 	}()
 	return kl, nil
@@ -1007,7 +1018,12 @@ func (kl *keyLister) Keys() <-chan string {
 }
 
 func (kl *keyLister) Stop() error {
-	return kl.watcher.Stop()
+	// Stop the watcher before waking the forwarding goroutine, so its
+	// deferred watcher.Stop can't race this one and return an error from
+	// an already unsubscribed watcher.
+	err := kl.watcher.Stop()
+	kl.stopOnce.Do(func() { close(kl.stop) })
+	return err
 }
 
 func (kl *keyLister) Error() <-chan error {
@@ -1047,6 +1063,9 @@ type watcher struct {
 	ctx           context.Context
 	initDoneTimer *time.Timer
 	errCh         chan error
+	stop          chan struct{}
+	stopOnce      sync.Once
+	stopped       bool
 }
 
 // Context returns the context for the watcher if set.
@@ -1070,6 +1089,7 @@ func (w *watcher) Stop() error {
 	if w == nil {
 		return nil
 	}
+	w.stopOnce.Do(func() { close(w.stop) })
 	return w.sub.Unsubscribe()
 }
 
@@ -1126,6 +1146,27 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		updates: make(chan KeyValueEntry, 256),
 		ctx:     o.ctx,
 		errCh:   make(chan error, 1),
+		stop:    make(chan struct{}),
+	}
+
+	var ctxDone <-chan struct{}
+	if o.ctx != nil {
+		ctxDone = o.ctx.Done()
+	}
+
+	// Gives up once the watcher is stopped or the context ends. Must be
+	// called with w.mu held, so w.updates can't be closed concurrently.
+	send := func(entry KeyValueEntry) {
+		if w.stopped {
+			return
+		}
+		select {
+		case w.updates <- entry:
+		case <-w.stop:
+			w.stopped = true
+		case <-ctxDone:
+			w.stopped = true
+		}
 	}
 
 	update := func(m *Msg) {
@@ -1160,7 +1201,7 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 				delta:    delta,
 				op:       op,
 			}
-			w.updates <- entry
+			send(entry)
 		}
 		// Check if done and initial values.
 		// Skip if UpdatesOnly() is set, since there will never be updates initially.
@@ -1174,7 +1215,7 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 					w.initDoneTimer.Stop()
 				}
 				w.initDone = true
-				w.updates <- nil
+				send(nil)
 			} else if w.initDoneTimer != nil {
 				w.initDoneTimer.Reset(kv.js.opts.wait)
 			}
@@ -1219,7 +1260,7 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		if sub.jsi != nil {
 			if sub.jsi.pending == 0 {
 				w.initDone = true
-				w.updates <- nil
+				send(nil)
 			} else {
 				w.initPending = sub.jsi.pending
 				// Set a timer to send the marker if we do not get any messages.
@@ -1232,7 +1273,7 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 						case w.errCh <- ErrKeyWatcherTimeout:
 						default:
 						}
-						w.updates <- nil
+						send(nil)
 					}
 				})
 			}
