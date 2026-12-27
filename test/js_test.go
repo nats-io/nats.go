@@ -10817,3 +10817,32 @@ func TestJetStreamDirectGetMsgWithStatusHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestJetStreamUpdateStreamSourceDomain(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"test"}}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		source := &nats.StreamSource{Name: "ORIGIN", Domain: "HUB"}
+		si, err := js.UpdateStream(&nats.StreamConfig{
+			Name:     "TEST",
+			Subjects: []string{"test"},
+			Sources:  []*nats.StreamSource{source},
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		ext := si.Config.Sources[0].External
+		if ext == nil || ext.APIPrefix != "$JS.HUB.API" {
+			t.Fatalf("Expected source to use the HUB domain, got external: %+v", ext)
+		}
+		if source.External != nil || source.Domain != "HUB" {
+			t.Fatalf("Caller's source was modified: %+v", source)
+		}
+	})
+}
