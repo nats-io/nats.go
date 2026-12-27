@@ -10817,3 +10817,36 @@ func TestJetStreamDirectGetMsgWithStatusHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestJetStreamSourcesWithDifferentTransforms(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		for _, name := range []string{"A", "B"} {
+			if _, err := js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{name}}); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+		}
+		cfg := &nats.StreamConfig{
+			Name: "TEST",
+			Sources: []*nats.StreamSource{
+				{Name: "A", SubjectTransforms: []nats.SubjectTransformConfig{{Source: "A", Destination: "foo.A"}}},
+				{Name: "B"},
+			},
+		}
+		// The server does not return sources in the configured order.
+		for range 20 {
+			if _, err := js.AddStream(cfg); err != nil {
+				t.Fatalf("Unexpected error on add: %v", err)
+			}
+			if _, err := js.UpdateStream(cfg); err != nil {
+				t.Fatalf("Unexpected error on update: %v", err)
+			}
+			if err := js.DeleteStream("TEST"); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+		}
+	})
+}

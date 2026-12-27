@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -327,6 +328,20 @@ func (ss *StreamSource) convertDomain() error {
 	}
 	ss.External = &ExternalStream{APIPrefix: fmt.Sprintf(jsExtDomainT, ss.Domain)}
 	return nil
+}
+
+// sameSourceTransformCounts reports whether both source lists have the same
+// numbers of subject transforms. The server does not preserve the source order.
+func sameSourceTransformCounts(a, b []*StreamSource) bool {
+	counts := func(sources []*StreamSource) []int {
+		n := make([]int, len(sources))
+		for i, ss := range sources {
+			n[i] = len(ss.SubjectTransforms)
+		}
+		slices.Sort(n)
+		return n
+	}
+	return slices.Equal(counts(a), counts(b))
 }
 
 // apiResponse is a standard response from the JetStream JSON API
@@ -945,10 +960,8 @@ func (js *js) AddStream(cfg *StreamConfig, opts ...JSOpt) (*StreamInfo, error) {
 		if len(cfg.Sources) != len(resp.Config.Sources) {
 			return nil, ErrStreamSourceNotSupported
 		}
-		for i := range cfg.Sources {
-			if len(cfg.Sources[i].SubjectTransforms) != 0 && len(resp.Sources[i].SubjectTransforms) == 0 {
-				return nil, ErrStreamSourceMultipleSubjectTransformsNotSupported
-			}
+		if !sameSourceTransformCounts(cfg.Sources, resp.Config.Sources) {
+			return nil, ErrStreamSourceMultipleSubjectTransformsNotSupported
 		}
 	}
 
@@ -1242,10 +1255,8 @@ func (js *js) UpdateStream(cfg *StreamConfig, opts ...JSOpt) (*StreamInfo, error
 		if len(cfg.Sources) != len(resp.Config.Sources) {
 			return nil, ErrStreamSourceNotSupported
 		}
-		for i := range cfg.Sources {
-			if len(cfg.Sources[i].SubjectTransforms) != 0 && len(resp.Sources[i].SubjectTransforms) == 0 {
-				return nil, ErrStreamSourceMultipleSubjectTransformsNotSupported
-			}
+		if !sameSourceTransformCounts(cfg.Sources, resp.Config.Sources) {
+			return nil, ErrStreamSourceMultipleSubjectTransformsNotSupported
 		}
 	}
 
