@@ -329,6 +329,32 @@ func (ss *StreamSource) convertDomain() error {
 	return nil
 }
 
+// convertStreamConfigDomains converts the domains of the mirror and sources to
+// external API prefixes, without modifying the caller's version.
+func convertStreamConfigDomains(cfg StreamConfig) (StreamConfig, error) {
+	// If we have a mirror and an external domain, convert to ext.APIPrefix.
+	if cfg.Mirror != nil && cfg.Mirror.Domain != _EMPTY_ {
+		// Copy so we do not change the caller's version.
+		cfg.Mirror = cfg.Mirror.copy()
+		if err := cfg.Mirror.convertDomain(); err != nil {
+			return StreamConfig{}, err
+		}
+	}
+	// Check sources for the same.
+	if len(cfg.Sources) > 0 {
+		cfg.Sources = append([]*StreamSource(nil), cfg.Sources...)
+		for i, ss := range cfg.Sources {
+			if ss.Domain != _EMPTY_ {
+				cfg.Sources[i] = ss.copy()
+				if err := cfg.Sources[i].convertDomain(); err != nil {
+					return StreamConfig{}, err
+				}
+			}
+		}
+	}
+	return cfg, nil
+}
+
 // apiResponse is a standard response from the JetStream JSON API
 type apiResponse struct {
 	Type  string    `json:"type"`
@@ -892,28 +918,9 @@ func (js *js) AddStream(cfg *StreamConfig, opts ...JSOpt) (*StreamInfo, error) {
 		defer cancel()
 	}
 
-	// In case we need to change anything, copy so we do not change the caller's version.
-	ncfg := *cfg
-
-	// If we have a mirror and an external domain, convert to ext.APIPrefix.
-	if cfg.Mirror != nil && cfg.Mirror.Domain != _EMPTY_ {
-		// Copy so we do not change the caller's version.
-		ncfg.Mirror = ncfg.Mirror.copy()
-		if err := ncfg.Mirror.convertDomain(); err != nil {
-			return nil, err
-		}
-	}
-	// Check sources for the same.
-	if len(ncfg.Sources) > 0 {
-		ncfg.Sources = append([]*StreamSource(nil), ncfg.Sources...)
-		for i, ss := range ncfg.Sources {
-			if ss.Domain != _EMPTY_ {
-				ncfg.Sources[i] = ss.copy()
-				if err := ncfg.Sources[i].convertDomain(); err != nil {
-					return nil, err
-				}
-			}
-		}
+	ncfg, err := convertStreamConfigDomains(*cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	req, err := json.Marshal(&ncfg)
@@ -1212,7 +1219,12 @@ func (js *js) UpdateStream(cfg *StreamConfig, opts ...JSOpt) (*StreamInfo, error
 		defer cancel()
 	}
 
-	req, err := json.Marshal(cfg)
+	ncfg, err := convertStreamConfigDomains(*cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := json.Marshal(&ncfg)
 	if err != nil {
 		return nil, err
 	}
