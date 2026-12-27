@@ -499,6 +499,8 @@ func (js *js) CreateKeyValue(cfg *KeyValueConfig) (KeyValue, error) {
 		scfg.MirrorDirect = true
 	} else if len(cfg.Sources) > 0 {
 		for _, ss := range cfg.Sources {
+			// Copy so we do not change the caller's version.
+			ss = ss.copy()
 			var sourceBucketName string
 			if strings.HasPrefix(ss.Name, kvBucketNamePre) {
 				sourceBucketName = ss.Name[len(kvBucketNamePre):]

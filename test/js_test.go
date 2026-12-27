@@ -10817,3 +10817,22 @@ func TestJetStreamDirectGetMsgWithStatusHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestKeyValueSourcesConfigNotModified(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "A"}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		source := &nats.StreamSource{Name: "A"}
+		if _, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "B", Sources: []*nats.StreamSource{source}}); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if source.Name != "A" || source.SubjectTransforms != nil {
+			t.Fatalf("Caller's source was modified: %+v", source)
+		}
+	})
+}
