@@ -1060,6 +1060,45 @@ func TestKeyValueListKeys(t *testing.T) {
 	})
 }
 
+func TestKeyValueListKeysStopGoroutineLeak(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		expectOk(t, err)
+
+		kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "LEAK_TEST"})
+		expectOk(t, err)
+
+		// More keys than both the watcher updates buffer and the lister keys
+		// buffer, so stopped listers would stay blocked on a send if Stop
+		// did not unblock them.
+		for i := range 600 {
+			_, err := kv.Put(fmt.Sprintf("k%03d", i), []byte("v"))
+			expectOk(t, err)
+		}
+
+		base := getStableNumGoroutine(t)
+		const iters = 5
+		for range iters {
+			lister, err := kv.ListKeys()
+			expectOk(t, err)
+			time.Sleep(100 * time.Millisecond)
+			expectOk(t, lister.Stop())
+		}
+		checkNoGoroutineLeak(t, base, "ListKeys().Stop() without draining")
+
+		// Same for a raw watcher: Stop must unblock the in-flight send
+		// without the caller reading from Updates.
+		base = getStableNumGoroutine(t)
+		for range iters {
+			w, err := kv.WatchAll()
+			expectOk(t, err)
+			time.Sleep(100 * time.Millisecond)
+			expectOk(t, w.Stop())
+		}
+		checkNoGoroutineLeak(t, base, "WatchAll().Stop() without draining")
+	})
+}
+
 func TestKeyValueCrossAccounts(t *testing.T) {
 	c := newTester(t)
 	accounts := `accounts: {
