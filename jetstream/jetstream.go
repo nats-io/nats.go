@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -459,8 +458,6 @@ type (
 
 // defaultAPITimeout is used if context.Background() or context.TODO() is passed to API calls.
 const defaultAPITimeout = 5 * time.Second
-
-var subjectRegexp = regexp.MustCompile(`^[^ >]*[>]?$`)
 
 // New returns a new JetStream instance.
 // It uses default API prefix ($JS.API) for JetStream API requests.
@@ -1035,7 +1032,9 @@ func validateSubject(subject string) error {
 	if subject == "" {
 		return fmt.Errorf("%w: %s", ErrInvalidSubject, "subject cannot be empty")
 	}
-	if subject[0] == '.' || subject[len(subject)-1] == '.' || !subjectRegexp.MatchString(subject) {
+	if subject[0] == '.' || subject[len(subject)-1] == '.' ||
+		strings.IndexByte(subject, ' ') >= 0 ||
+		strings.IndexByte(subject[:len(subject)-1], '>') >= 0 {
 		return fmt.Errorf("%w: %s", ErrInvalidSubject, subject)
 	}
 	return nil

@@ -14,8 +14,13 @@
 package jetstream
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	mrand "math/rand"
+	"regexp"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1023,5 +1028,263 @@ func TestPushSubscriptionHeartbeatTimerDoesNotBlockStop(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("heartbeat timer callback deadlocked waiting on full errs channel while holding lock")
+	}
+}
+
+func TestJetStreamValidatorsDifferentialParity(t *testing.T) {
+	bucketRe := regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	keyRe := regexp.MustCompile(`^[-/_=\.a-zA-Z0-9]+$`)
+	searchKeyRe := regexp.MustCompile(`^[-/_=\.a-zA-Z0-9*]*[>]?$`)
+	subjRe := regexp.MustCompile(`^[^ >]*[>]?$`)
+
+	bucketRef := func(b string) bool {
+		return len(b) > 0 && bucketRe.MatchString(b)
+	}
+	keyRef := func(k string) bool {
+		if len(k) == 0 || k[0] == '.' || k[len(k)-1] == '.' || strings.Contains(k, "..") {
+			return false
+		}
+		return keyRe.MatchString(k)
+	}
+	searchKeyRef := func(k string) bool {
+		if len(k) == 0 || k[0] == '.' || k[len(k)-1] == '.' || strings.Contains(k, "..") {
+			return false
+		}
+		if !searchKeyRe.MatchString(k) {
+			return false
+		}
+		for _, tok := range strings.Split(k, ".") {
+			if len(tok) > 1 && strings.ContainsAny(tok, "*>") {
+				return false
+			}
+		}
+		return true
+	}
+	validateSubjRef := func(s string) error {
+		if s == "" {
+			return fmt.Errorf("%w: %s", ErrInvalidSubject, "subject cannot be empty")
+		}
+		if s[0] == '.' || s[len(s)-1] == '.' || !subjRe.MatchString(s) {
+			return fmt.Errorf("%w: %s", ErrInvalidSubject, s)
+		}
+		return nil
+	}
+
+	checkAll := func(t *testing.T, s string) {
+		t.Helper()
+		if got, want := bucketValid(s), bucketRef(s); got != want {
+			t.Fatalf("bucketValid(%q) = %v, want %v", s, got, want)
+		}
+		if got, want := keyValid(s), keyRef(s); got != want {
+			t.Fatalf("keyValid(%q) = %v, want %v", s, got, want)
+		}
+		if got, want := searchKeyValid(s), searchKeyRef(s); got != want {
+			t.Fatalf("searchKeyValid(%q) = %v, want %v", s, got, want)
+		}
+		gotErr := validateSubject(s)
+		wantErr := validateSubjRef(s)
+		if (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
+			t.Fatalf("validateSubject(%q) = %v, want %v", s, gotErr, wantErr)
+		}
+	}
+
+	// Exhaustive check across all 256 byte values in 4 positions.
+	for b := range 256 {
+		ch := string([]byte{byte(b)})
+		checkAll(t, ch)
+		checkAll(t, ch+"abc")
+		checkAll(t, "ab"+ch+"cd")
+		checkAll(t, "abc"+ch)
+	}
+
+	// Targeted edge cases including wildcards, dots, whitespace, and invalid UTF-8.
+	edgeCases := []string{
+		"", ".", "..", "...", ".a", "a.", "a..b", "a.b..c", "a.b.c",
+		"*", ">", "*.*", "*.>", ">.*", "a.*", "a.>", "a.*.>", "a.*.b.>",
+		"a.*>", "a.*b", "a.b*", "a.b*c", "a**", "**", "*a", "a*",
+		"a>", ">a", "a.>>", ">>", ">.", ".>", ".*", "*.", "a..>", "a..*",
+		"test.>.A", "test >", "> ", " >", "test\nA", "test\rA", "test\tA",
+		"test\xffA", "a\x80b", "a\xc0b", "日本.語", "foo_bar-123/456=789",
+	}
+	for _, s := range edgeCases {
+		checkAll(t, s)
+	}
+
+	// 2,000 seeded random inputs across both key-like and arbitrary byte alphabets.
+	rng := mrand.New(mrand.NewSource(42))
+	keyAlpha := []byte("abcXYZ019-_/.=*> \t\n!")
+	for range 1500 {
+		n := rng.Intn(40)
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = keyAlpha[rng.Intn(len(keyAlpha))]
+		}
+		checkAll(t, string(buf))
+	}
+	for range 500 {
+		n := rng.Intn(32)
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte(rng.Intn(256))
+		}
+		checkAll(t, string(buf))
+	}
+
+	// ObjectStore bucket validation entrypoints must reject invalid names identically.
+	js := &jetStream{}
+	for _, bad := range []string{"", "bad.bucket", "bad bucket", "bad/bucket", "bad>"} {
+		if _, err := js.prepareObjectStoreConfig(ObjectStoreConfig{Bucket: bad}); !errors.Is(err, ErrInvalidStoreName) {
+			t.Fatalf("prepareObjectStoreConfig(%q) err = %v, want %v", bad, err, ErrInvalidStoreName)
+		}
+		if _, err := js.ObjectStore(context.Background(), bad); !errors.Is(err, ErrInvalidStoreName) {
+			t.Fatalf("ObjectStore(%q) err = %v, want %v", bad, err, ErrInvalidStoreName)
+		}
+		if err := js.DeleteObjectStore(context.Background(), bad); !errors.Is(err, ErrInvalidStoreName) {
+			t.Fatalf("DeleteObjectStore(%q) err = %v, want %v", bad, err, ErrInvalidStoreName)
+		}
+	}
+}
+
+func TestJetStreamValidatorsZeroAllocs(t *testing.T) {
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !searchKeyValid("users.*.profile.>") {
+			t.Fatal("expected valid search key")
+		}
+	}); allocs != 0 {
+		t.Errorf("searchKeyValid(users.*.profile.>) allocs = %v, want 0", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !searchKeyValid("a.b.c.d.e.f.g.*") {
+			t.Fatal("expected valid search key")
+		}
+	}); allocs != 0 {
+		t.Errorf("searchKeyValid(8 tokens) allocs = %v, want 0", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !keyValid("users.profile.1234567890.preferences_v2") {
+			t.Fatal("expected valid key")
+		}
+	}); allocs != 0 {
+		t.Errorf("keyValid allocs = %v, want 0", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !bucketValid("orders_prod-bucket_01") {
+			t.Fatal("expected valid bucket")
+		}
+	}); allocs != 0 {
+		t.Errorf("bucketValid allocs = %v, want 0", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if err := validateSubject("orders.us-east.created.>"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}); allocs != 0 {
+		t.Errorf("validateSubject allocs = %v, want 0", allocs)
+	}
+
+	// Verify concurrent validation is race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				if !bucketValid("bucket_1-prod") || !keyValid("a.b.c/d=e_f-1") ||
+					!searchKeyValid("a.*.c.>") || validateSubject("events.orders.>") != nil {
+					t.Error("unexpected validation failure")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkKVKeyValid(b *testing.B) {
+	cases := []struct {
+		name string
+		key  string
+	}{
+		{"Short_12B", "users.123456"},
+		{"Typical_40B", "users.profile.1234567890.preferences_v2"},
+		{"Long_128B", strings.Repeat("segment_0123456.", 8) + "leaf"},
+		{"Invalid_Mid", "users.profile.bad key.preferences"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var sink bool
+			for b.Loop() {
+				sink = keyValid(tc.key)
+			}
+			_ = sink
+		})
+	}
+}
+
+func BenchmarkKVSearchKeyValid(b *testing.B) {
+	cases := []struct {
+		name string
+		key  string
+	}{
+		{"Wildcard_3Tok", "users.*.>"},
+		{"Wildcard_8Tok", "a.b.c.*.e.f.g.>"},
+		{"Literal_40B", "users.profile.1234567890.preferences_v2"},
+		{"Invalid_MidWildcard", "users.prof*le.1234567890.preferences"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var sink bool
+			for b.Loop() {
+				sink = searchKeyValid(tc.key)
+			}
+			_ = sink
+		})
+	}
+}
+
+func BenchmarkKVBucketValid(b *testing.B) {
+	cases := []struct {
+		name   string
+		bucket string
+	}{
+		{"Typical_24B", "orders_prod-bucket_00001"},
+		{"Long_64B", strings.Repeat("bucket_segment-0", 4)},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var sink bool
+			for b.Loop() {
+				sink = bucketValid(tc.bucket)
+			}
+			_ = sink
+		})
+	}
+}
+
+func BenchmarkJSValidateSubject(b *testing.B) {
+	cases := []struct {
+		name string
+		subj string
+	}{
+		{"Typical_32B", "events.orders.us-east-1.created"},
+		{"Wildcard_48B", "events.orders.us-east-1.tenant-42.account-99.>"},
+		{"Long_128B", strings.Repeat("service.region1.", 8) + ">"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var sink error
+			for b.Loop() {
+				sink = validateSubject(tc.subj)
+			}
+			_ = sink
+		})
 	}
 }
