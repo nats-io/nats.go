@@ -249,7 +249,10 @@ type RootCAsHandler func() (*x509.CertPool, error)
 // SignatureHandler is used to sign a nonce from the server while
 // authenticating with nkeys. The user should sign the nonce and
 // return the raw signature. The client will base64 encode this to
-// send to the server.
+// send to the server. A post-quantum (ML-DSA) key must sign with
+// SignWithContext and nkeys.ContextClientAuthNonceV1, or
+// nkeys.ContextProxyAuthNonceV1 for a ProxySignature callback;
+// an Ed25519 key signs the nonce as is.
 type SignatureHandler func([]byte) ([]byte, error)
 
 // AuthTokenHandler is used to generate a new token.
@@ -1596,8 +1599,7 @@ func UserCredentialBytes(userOrChainedFileBytes []byte, seedFiles ...[]byte) Opt
 		}
 		defer kp.Wipe()
 
-		sig, _ := kp.Sign(nonce)
-		return sig, nil
+		return signNonce(kp, nonce)
 	}
 
 	return UserJWT(userCB, sigCB)
@@ -1618,8 +1620,7 @@ func UserJWTAndSeed(jwt string, seed string) Option {
 		// Wipe our key on exit.
 		defer kp.Wipe()
 
-		sig, _ := kp.Sign(nonce)
-		return sig, nil
+		return signNonce(kp, nonce)
 	}
 
 	return UserJWT(userCB, sigCB)
@@ -7276,8 +7277,17 @@ func sigHandler(nonce []byte, seedFile string) ([]byte, error) {
 	// Wipe our key on exit.
 	defer kp.Wipe()
 
-	sig, _ := kp.Sign(nonce)
-	return sig, nil
+	return signNonce(kp, nonce)
+}
+
+// signNonce signs the server's CONNECT nonce. Post-quantum (ML-DSA) keys sign
+// with the client auth nonce context, as the server verifies them with it;
+// Ed25519 keys sign the nonce as is.
+func signNonce(kp nkeys.KeyPair, nonce []byte) ([]byte, error) {
+	if kp.Algorithm().IsPostQuantum() {
+		return kp.SignWithContext(nonce, nkeys.ContextClientAuthNonceV1)
+	}
+	return kp.Sign(nonce)
 }
 
 type timeoutWriter struct {
