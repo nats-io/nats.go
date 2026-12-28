@@ -1722,6 +1722,50 @@ func TestListKeyValueStoresStopsWhenContextDone(t *testing.T) {
 	})
 }
 
+func TestKeyValueMirrorSameAccount(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		origin, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "ORIGIN"})
+		expectOk(t, err)
+		_, err = origin.PutString(ctx, "name", "derek")
+		expectOk(t, err)
+
+		mirror, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket: "MIRROR",
+			Mirror: &jetstream.StreamSource{Name: "ORIGIN"},
+		})
+		expectOk(t, err)
+
+		expectValue := func(key, value string) {
+			t.Helper()
+			checkFor(t, 5*time.Second, 15*time.Millisecond, func() error {
+				e, err := mirror.Get(ctx, key)
+				if err != nil {
+					return err
+				}
+				if string(e.Value()) != value {
+					return fmt.Errorf("Expected value %q; got %q", value, e.Value())
+				}
+				return nil
+			})
+		}
+
+		expectValue("name", "derek")
+
+		_, err = mirror.PutString(ctx, "age", "22")
+		expectOk(t, err)
+		expectValue("age", "22")
+
+		keys, err := mirror.Keys(ctx)
+		expectOk(t, err)
+		slices.Sort(keys)
+		if !slices.Equal(keys, []string{"age", "name"}) {
+			t.Fatalf("Unexpected keys: %v", keys)
+		}
+	})
+}
+
 func TestKeyValueMirrorCrossDomains(t *testing.T) {
 	keyExists := func(t *testing.T, kv jetstream.KeyValue, key string, expected string) jetstream.KeyValueEntry {
 		var e jetstream.KeyValueEntry
