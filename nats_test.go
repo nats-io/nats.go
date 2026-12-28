@@ -1456,6 +1456,58 @@ func TestExpiredAuthentication(t *testing.T) {
 	}
 }
 
+// the server verifies a post-quantum nonce signature with the client auth
+// nonce context, and an ed25519 one with none
+func TestSignNonceAlgorithms(t *testing.T) {
+	nonce := []byte("this-is-a-server-nonce")
+	for _, alg := range []nkeys.Alg{nkeys.AlgEd25519, nkeys.AlgMLDSA44, nkeys.AlgMLDSA65, nkeys.AlgMLDSA87} {
+		t.Run(alg.String(), func(t *testing.T) {
+			kp, err := nkeys.CreateUser(alg)
+			if err != nil {
+				t.Fatalf("Error creating user: %v", err)
+			}
+			seed, _ := kp.Seed()
+			pk, _ := kp.PublicKey()
+			pub, err := nkeys.FromPublicKey(pk)
+			if err != nil {
+				t.Fatalf("Error parsing public key: %v", err)
+			}
+
+			opts := map[string]Option{
+				"UserJWTAndSeed":      UserJWTAndSeed("jwt", string(seed)),
+				"UserCredentialBytes": UserCredentialBytes([]byte("jwt"), seed),
+				"UserCredentials":     UserCredentials(createTmpFile(t, []byte("jwt")), createTmpFile(t, seed)),
+			}
+			nkeyOpt, err := NkeyOptionFromSeed(createTmpFile(t, seed))
+			if err != nil {
+				t.Fatalf("Error loading seed: %v", err)
+			}
+			opts["NkeyOptionFromSeed"] = nkeyOpt
+
+			for name, opt := range opts {
+				var o Options
+				if err := opt(&o); err != nil {
+					t.Fatalf("%s: error applying option: %v", name, err)
+				}
+				sig, err := o.SignatureCB(nonce)
+				if err != nil {
+					t.Fatalf("%s: error signing nonce: %v", name, err)
+				}
+				if alg.IsPostQuantum() {
+					if err := pub.VerifyWithContext(nonce, sig, nkeys.ContextClientAuthNonceV1); err != nil {
+						t.Fatalf("%s: signature not verified with the client auth nonce context: %v", name, err)
+					}
+					if err := pub.Verify(nonce, sig); err == nil {
+						t.Fatalf("%s: signature verified without a context", name)
+					}
+				} else if err := pub.Verify(nonce, sig); err != nil {
+					t.Fatalf("%s: signature not verified: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
 func createTmpFile(t *testing.T, content []byte) string {
 	t.Helper()
 	conf, err := os.CreateTemp("", "")
@@ -1497,7 +1549,7 @@ func TestNKeyOptionFromSeed(t *testing.T) {
 	}
 	os.Remove(seedFile)
 
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreateUser(nkeys.AlgEd25519)
 	seed, _ := kp.Seed()
 	seedFile = createTmpFile(t, seed)
 	opt, err := NkeyOptionFromSeed(seedFile)
