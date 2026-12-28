@@ -1386,7 +1386,9 @@ func mapStreamToKVS(js *js, info *StreamInfo) *kvs {
 			kv.pre = fmt.Sprintf(kvSubjectsPreTmpl, bucket)
 			kv.putPre = fmt.Sprintf(kvSubjectsPreDomainTmpl, m.External.APIPrefix, bucket)
 		} else {
-			kv.putPre = fmt.Sprintf(kvSubjectsPreTmpl, bucket)
+			// The mirror stream keeps the origin's subjects.
+			kv.pre = fmt.Sprintf(kvSubjectsPreTmpl, bucket)
+			kv.putPre = kv.pre
 		}
 	}
 

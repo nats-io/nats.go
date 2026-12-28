@@ -1362,6 +1362,51 @@ func TestListKeyValueStoresIncludesMirrors(t *testing.T) {
 	})
 }
 
+func TestKeyValueMirrorSameAccount(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		expectOk(t, err)
+
+		origin, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "ORIGIN"})
+		expectOk(t, err)
+		_, err = origin.PutString("name", "derek")
+		expectOk(t, err)
+
+		mirror, err := js.CreateKeyValue(&nats.KeyValueConfig{
+			Bucket: "MIRROR",
+			Mirror: &nats.StreamSource{Name: "ORIGIN"},
+		})
+		expectOk(t, err)
+
+		expectValue := func(key, value string) {
+			t.Helper()
+			checkFor(t, 5*time.Second, 15*time.Millisecond, func() error {
+				e, err := mirror.Get(key)
+				if err != nil {
+					return err
+				}
+				if string(e.Value()) != value {
+					return fmt.Errorf("Expected value %q; got %q", value, e.Value())
+				}
+				return nil
+			})
+		}
+
+		expectValue("name", "derek")
+
+		_, err = mirror.PutString("age", "22")
+		expectOk(t, err)
+		expectValue("age", "22")
+
+		keys, err := mirror.Keys()
+		expectOk(t, err)
+		slices.Sort(keys)
+		if !slices.Equal(keys, []string{"age", "name"}) {
+			t.Fatalf("Unexpected keys: %v", keys)
+		}
+	})
+}
+
 func TestKeyValueMirrorCrossDomains(t *testing.T) {
 	keyExists := func(t *testing.T, kv nats.KeyValue, key string, expected string) nats.KeyValueEntry {
 		var e nats.KeyValueEntry
