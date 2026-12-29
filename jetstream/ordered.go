@@ -377,8 +377,13 @@ func (s *orderedSubscription) resetMessages() error {
 		return err
 	}
 	c.Lock()
+	defer c.Unlock()
+	if s.closed.Load() == 1 {
+		// Stopped after the reset, so Stop did not see the new iterator.
+		cc.Stop()
+		return ErrMsgIteratorClosed
+	}
 	c.currentSub = cc.(*pullSubscription)
-	c.Unlock()
 	return nil
 }
 
@@ -577,6 +582,7 @@ func (c *orderedConsumer) reset() error {
 
 	c.cursor.deliverSeq = 0
 	consumerConfig := c.getConsumerConfig()
+	sub := c.subscription
 
 	var err error
 	var cons Consumer
@@ -586,10 +592,13 @@ func (c *orderedConsumer) reset() error {
 		initialInterval: time.Second,
 		factor:          2,
 		maxInterval:     10 * time.Second,
-		cancel:          c.subscription.done,
+		cancel:          sub.done,
 	}
+	// Creating the consumer is retried for as long as it fails, so it must not
+	// hold the lock: Stop and Drain need it to cancel the retries.
+	c.Unlock()
 	err = retryWithBackoff(func(attempt int) (bool, error) {
-		isClosed := c.subscription.closed.Load() == 1
+		isClosed := sub.closed.Load() == 1
 		if isClosed {
 			return false, errOrderedConsumerClosed
 		}
@@ -601,6 +610,11 @@ func (c *orderedConsumer) reset() error {
 		}
 		return false, nil
 	}, backoffOpts)
+	c.Lock()
+	// Canceled retries return no error and no consumer.
+	if sub.closed.Load() == 1 {
+		return errOrderedConsumerClosed
+	}
 	if err != nil {
 		return err
 	}
