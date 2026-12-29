@@ -802,6 +802,186 @@ func TestOrderedConsumerConsumeResetWait(t *testing.T) {
 	})
 }
 
+func TestOrderedConsumerStopDuringReset(t *testing.T) {
+	// The server reports a deleted consumer only to pull requests it has.
+	waitForPull := func(t *testing.T, c jetstream.Consumer) {
+		t.Helper()
+		ctx := newTesterCtx(t, 5*time.Second)
+		checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+			info, err := c.Info(ctx)
+			if err != nil {
+				return err
+			}
+			if info.NumWaiting == 0 {
+				return errors.New("no pull request on the server")
+			}
+			return nil
+		})
+	}
+	// The consumer cannot be created again once the stream is deleted, so the
+	// reset is retried after about 1s and then waits for 2s.
+	failReset := func(t *testing.T, nc *nats.Conn, js jetstream.JetStream, c jetstream.Consumer) {
+		t.Helper()
+		waitForPull(t, c)
+		creates, err := nc.SubscribeSync("$JS.API.CONSUMER.CREATE.foo.>")
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if err := js.DeleteStream(newTesterCtx(t, 5*time.Second), "foo"); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		for range 2 {
+			if _, err := creates.NextMsg(5 * time.Second); err != nil {
+				t.Fatalf("Error waiting for consumer create: %v", err)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	checkFast := func(t *testing.T, name string, f func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f()
+		}()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("%s did not return within 500ms", name)
+		}
+	}
+	newOrderedConsumer := func(t *testing.T, js jetstream.JetStream) jetstream.Consumer {
+		t.Helper()
+		ctx := newTesterCtx(t, 5*time.Second)
+		s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		c, err := s.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		return c
+	}
+
+	for _, test := range []struct {
+		name string
+		stop func(jetstream.ConsumeContext)
+	}{
+		{name: "consume, stop", stop: jetstream.ConsumeContext.Stop},
+		{name: "consume, drain", stop: jetstream.ConsumeContext.Drain},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+				c := newOrderedConsumer(t, js)
+				cc, err := c.Consume(func(jetstream.Msg) {})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				failReset(t, nc, js, c)
+
+				checkFast(t, "CachedInfo", func() { c.CachedInfo() })
+				checkFast(t, "Stopping", func() { test.stop(cc) })
+				checkFast(t, "Closing", func() { <-cc.Closed() })
+			})
+		})
+	}
+
+	for _, test := range []struct {
+		name string
+		stop func(jetstream.MessagesContext)
+	}{
+		{name: "messages, stop", stop: jetstream.MessagesContext.Stop},
+		{name: "messages, drain", stop: jetstream.MessagesContext.Drain},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+				c := newOrderedConsumer(t, js)
+				it, err := c.Messages()
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				nextErr := make(chan error, 1)
+				go func() {
+					_, err := it.Next()
+					nextErr <- err
+				}()
+				failReset(t, nc, js, c)
+
+				checkFast(t, "Stopping", func() { test.stop(it) })
+				checkFast(t, "Next", func() { err = <-nextErr })
+				if !errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+					t.Fatalf("Unexpected error; want %v; got %v", jetstream.ErrMsgIteratorClosed, err)
+				}
+			})
+		})
+	}
+
+	t.Run("messages, stop before the new consumer is returned", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			// Pass API requests on to the server, holding back the reply to the
+			// consumer create of the reset.
+			var hold atomic.Bool
+			held := make(chan struct{})
+			release := make(chan struct{})
+			if _, err := nc.Subscribe("SLOW.API.>", func(m *nats.Msg) {
+				subject := "$JS" + strings.TrimPrefix(m.Subject, "SLOW")
+				if !strings.HasPrefix(m.Subject, "SLOW.API.CONSUMER.CREATE.") || !hold.CompareAndSwap(true, false) {
+					if err := nc.PublishRequest(subject, m.Reply, m.Data); err != nil {
+						t.Errorf("Unexpected error: %v", err)
+					}
+					return
+				}
+				go func() {
+					resp, err := nc.Request(subject, m.Data, 5*time.Second)
+					if err != nil {
+						t.Errorf("Unexpected error: %v", err)
+						return
+					}
+					close(held)
+					<-release
+					if err := m.Respond(resp.Data); err != nil {
+						t.Errorf("Unexpected error: %v", err)
+					}
+				}()
+			}); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			slowJS, err := jetstream.NewWithAPIPrefix(nc, "SLOW.API")
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c := newOrderedConsumer(t, slowJS)
+			it, err := c.Messages()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			nextErr := make(chan error, 1)
+			go func() {
+				_, err := it.Next()
+				nextErr <- err
+			}()
+			waitForPull(t, c)
+			hold.Store(true)
+			if err := js.DeleteConsumer(newTesterCtx(t, 5*time.Second), "foo", c.CachedInfo().Name); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			select {
+			case <-held:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for consumer reset")
+			}
+
+			checkFast(t, "Stopping", it.Stop)
+			close(release)
+			checkFast(t, "Next", func() { err = <-nextErr })
+			if !errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+				t.Fatalf("Unexpected error; want %v; got %v", jetstream.ErrMsgIteratorClosed, err)
+			}
+		})
+	})
+}
+
 func TestOrderedConsumerMessages(t *testing.T) {
 	testSubject := "FOO.123"
 	testMsgs := []string{"m1", "m2", "m3", "m4", "m5"}
