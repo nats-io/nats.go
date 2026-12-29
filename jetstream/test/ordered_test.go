@@ -2373,6 +2373,131 @@ func TestOrderedConsumerCloseConn(t *testing.T) {
 	})
 }
 
+func TestOrderedConsumerCloseConnDuringReset(t *testing.T) {
+	newOrderedConsumer := func(t *testing.T, js jetstream.JetStream) jetstream.Consumer {
+		t.Helper()
+		ctx := newTesterCtx(t, 5*time.Second)
+		s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		c, err := s.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		return c
+	}
+	// closeDuringReset deletes the stream, so the consumer cannot be created
+	// again, and closes the connection after the first attempt.
+	closeDuringReset := func(t *testing.T, nc *nats.Conn, js jetstream.JetStream, c jetstream.Consumer) {
+		t.Helper()
+		ctx := newTesterCtx(t, 10*time.Second)
+		// The server reports a deleted consumer only to pull requests it has.
+		checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+			info, err := c.Info(ctx)
+			if err != nil {
+				return err
+			}
+			if info.NumWaiting == 0 {
+				return errors.New("no pull request on the server")
+			}
+			return nil
+		})
+		creates, err := nc.SubscribeSync("$JS.API.CONSUMER.CREATE.foo.>")
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if err := js.DeleteStream(ctx, "foo"); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if _, err := creates.NextMsg(5 * time.Second); err != nil {
+			t.Fatalf("Error waiting for consumer create: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		nc.Close()
+	}
+
+	t.Run("consume", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			c := newOrderedConsumer(t, js)
+			errs := make(chan error, 10)
+			cc, err := c.Consume(func(jetstream.Msg) {}, jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+				errs <- err
+			}))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			closeDuringReset(t, nc, js, c)
+
+			select {
+			case <-cc.Closed():
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for consume to be closed")
+			}
+			for _, want := range []error{jetstream.ErrConsumerDeleted, jetstream.ErrConnectionClosed} {
+				select {
+				case err := <-errs:
+					if !errors.Is(err, want) {
+						t.Fatalf("Unexpected error; want %v; got %v", want, err)
+					}
+				default:
+					t.Fatalf("Error handler not called with %v", want)
+				}
+			}
+			select {
+			case err := <-errs:
+				t.Fatalf("Unexpected error: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	})
+
+	t.Run("messages", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			c := newOrderedConsumer(t, js)
+			it, err := c.Messages()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			nextErr := make(chan error, 1)
+			go func() {
+				_, err := it.Next()
+				nextErr <- err
+			}()
+			closeDuringReset(t, nc, js, c)
+
+			select {
+			case err := <-nextErr:
+				if !errors.Is(err, jetstream.ErrMsgIteratorClosed) || !errors.Is(err, jetstream.ErrConnectionClosed) {
+					t.Fatalf("Unexpected error; want %v and %v; got %v", jetstream.ErrMsgIteratorClosed, jetstream.ErrConnectionClosed, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for Next to return")
+			}
+		})
+	})
+
+	t.Run("fetch", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			c := newOrderedConsumer(t, js)
+			nc.Close()
+			fetchErr := make(chan error, 1)
+			go func() {
+				_, err := c.Fetch(1)
+				fetchErr <- err
+			}()
+			select {
+			case err := <-fetchErr:
+				if !errors.Is(err, nats.ErrConnectionClosed) {
+					t.Fatalf("Unexpected error; want %v; got %v", nats.ErrConnectionClosed, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for Fetch to return")
+			}
+		})
+	})
+}
+
 func TestOrderedConsumerCustomPrefix(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx, cancel := context.WithCancel(context.Background())
