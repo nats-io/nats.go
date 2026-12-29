@@ -199,6 +199,10 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 						continue
 					}
 					c.errHandler(c.serial)(c.currentSub, err)
+					if errors.Is(err, nats.ErrConnectionClosed) {
+						// errHandler stopped the subscription.
+						continue
+					}
 				}
 				c.Lock()
 				serial := c.serial
@@ -206,6 +210,11 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 				c.Unlock()
 				if cc, err := c.currentConsumer.Consume(internalHandler(serial), consumeOpts...); err != nil {
 					c.errHandler(serial)(cc, err)
+					if errors.Is(err, nats.ErrConnectionDraining) {
+						// No inner subscription is left to report that the
+						// connection was closed.
+						sub.Stop()
+					}
 				} else {
 					c.Lock()
 					c.currentSub = cc.(*pullSubscription)
@@ -227,6 +236,10 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 
 func (c *orderedConsumer) errHandler(serial int) func(cc ConsumeContext, err error) {
 	return func(cc ConsumeContext, err error) {
+		if errors.Is(err, nats.ErrConnectionClosed) {
+			// Returned when the connection is closed during a reset.
+			err = ErrConnectionClosed
+		}
 		c.Lock()
 
 		if c.userErrHandler != nil && !errors.Is(err, errOrderedSequenceMismatch) && !errors.Is(err, errConnected) {
@@ -369,6 +382,10 @@ func (s *orderedSubscription) resetMessages() error {
 	if err := c.reset(); err != nil {
 		if errors.Is(err, errOrderedConsumerClosed) {
 			return ErrMsgIteratorClosed
+		}
+		if errors.Is(err, nats.ErrConnectionClosed) {
+			s.Stop()
+			return fmt.Errorf("%w: %w", ErrMsgIteratorClosed, ErrConnectionClosed)
 		}
 		return err
 	}
@@ -597,7 +614,7 @@ func (c *orderedConsumer) reset() error {
 		defer cancel()
 		cons, err = c.js.CreateOrUpdateConsumer(ctx, c.stream, *consumerConfig)
 		if err != nil {
-			return true, err
+			return !errors.Is(err, nats.ErrConnectionClosed), err
 		}
 		return false, nil
 	}, backoffOpts)
