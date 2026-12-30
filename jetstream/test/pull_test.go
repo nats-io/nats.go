@@ -1785,7 +1785,7 @@ func TestPullConsumerMessages(t *testing.T) {
 	})
 
 	t.Run("with idle heartbeat", func(t *testing.T) {
-		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
 			ctx := newTesterCtx(t, 5*time.Second)
 			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
 			if err != nil {
@@ -1795,10 +1795,13 @@ func TestPullConsumerMessages(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
-			// remove consumer to force missing heartbeats
+			// Remove the consumer and capture its pulls to suppress 503s,
+			// isolating missing heartbeats from missing-resource errors.
 			if err := s.DeleteConsumer(ctx, c.CachedInfo().Name); err != nil {
 				t.Fatalf("Error deleting consumer: %s", err)
 			}
+			pulls := watchPulls(t, nc, "foo")
+			defer pulls.Unsubscribe()
 
 			it, err := c.Messages(jetstream.PullHeartbeat(500 * time.Millisecond))
 			if err != nil {
@@ -2560,7 +2563,7 @@ func TestPullConsumerConsume(t *testing.T) {
 	})
 
 	t.Run("with missing heartbeat", func(t *testing.T) {
-		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
 			ctx := newTesterCtx(t, 5*time.Second)
 			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
 			if err != nil {
@@ -2571,10 +2574,13 @@ func TestPullConsumerConsume(t *testing.T) {
 				t.Fatalf("Unexpected error: %v", err)
 			}
 
-			// delete consumer to force missing heartbeat error
+			// Capture the deleted consumer's pulls so only the injected 503
+			// arrives before the heartbeat watchdog fires.
 			if err := s.DeleteConsumer(ctx, c.CachedInfo().Name); err != nil {
 				t.Fatalf("Error deleting consumer: %s", err)
 			}
+			pulls := watchPulls(t, nc, "foo")
+			defer pulls.Unsubscribe()
 
 			errs := make(chan error, 1)
 			now := time.Now()
@@ -2589,7 +2595,8 @@ func TestPullConsumerConsume(t *testing.T) {
 			}
 			defer l.Stop()
 
-			// if the consumer does not exist, server will return ErrNoResponders
+			sendStatuses(t, nc, nextPull(t, pulls), "503")
+			// The rejected pull reports ErrNoResponders before missing heartbeats.
 			select {
 			case err := <-errs:
 				if !errors.Is(err, nats.ErrNoResponders) {
@@ -4373,7 +4380,7 @@ func TestOrderedConsumerMissingResource(t *testing.T) {
 				t.Fatalf("Unexpected error: %v", err)
 			}
 			watcher := dialInstance(t, inst)
-			pulls := watchPulls(t, watcher)
+			pulls := watchPulls(t, watcher, "ORDERS")
 			infoReqs := watchInfo(t, watcher)
 
 			if mode == "Consume" {
@@ -4412,10 +4419,92 @@ func TestOrderedConsumerMissingResource(t *testing.T) {
 	}
 }
 
-// watchPulls subscribes to the pull requests of stream ORDERS.
-func watchPulls(t *testing.T, nc *nats.Conn) *nats.Subscription {
+func TestPullConsumerNoRespondersRecovery(t *testing.T) {
+	type pullOpt interface {
+		jetstream.PullConsumeOpt
+		jetstream.PullMessagesOpt
+	}
+	for _, mode := range []string{"Consume", "Messages"} {
+		for _, limit := range []struct {
+			name string
+			opt  pullOpt
+		}{
+			{"messages", jetstream.PullMaxMessages(1)},
+			{"bytes", jetstream.PullMaxBytes(1024)},
+		} {
+			t.Run(mode+"/"+limit.name, func(t *testing.T) {
+				withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+					ctx := newTesterCtx(t, 10*time.Second)
+					stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORDERS", Subjects: []string{"orders.>"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg := jetstream.ConsumerConfig{Durable: "worker", AckPolicy: jetstream.AckNonePolicy}
+					cons, err := stream.CreateOrUpdateConsumer(ctx, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := stream.DeleteConsumer(ctx, cfg.Durable); err != nil {
+						t.Fatal(err)
+					}
+					// Capture the unserved pull so its 503 can be delivered after
+					// the consumer is back, without relying on election timing.
+					pulls := watchPulls(t, nc, "ORDERS")
+					defer pulls.Unsubscribe()
+					delivered := make(chan error, 1)
+					received := func(msg jetstream.Msg, err error) {
+						if err == nil && string(msg.Data()) != "message" {
+							err = fmt.Errorf("Unexpected message: %q", msg.Data())
+						}
+						delivered <- err
+					}
+					if mode == "Consume" {
+						cc, err := cons.Consume(func(msg jetstream.Msg) { received(msg, nil) }, limit.opt)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer cc.Stop()
+					} else {
+						it, err := cons.Messages(limit.opt)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer it.Stop()
+						go func() { received(it.Next()) }()
+					}
+					inbox := nextPull(t, pulls)
+					if _, err := stream.CreateOrUpdateConsumer(ctx, cfg); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := js.Publish(ctx, "orders.a", []byte("message")); err != nil {
+						t.Fatal(err)
+					}
+					start := time.Now()
+					sendStatuses(t, nc, inbox, "503")
+					if _, err := pulls.NextMsg(2 * time.Second); err != nil {
+						t.Fatalf("No replacement pull before the heartbeat watchdog: %v", err)
+					}
+					if time.Since(start) < 50*time.Millisecond {
+						t.Fatal("Pull retried without backoff")
+					}
+					select {
+					case err := <-delivered:
+						if err != nil {
+							t.Fatal(err)
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatal("No message after the consumer recovered")
+					}
+				})
+			})
+		}
+	}
+}
+
+// watchPulls subscribes to the pull requests of the given stream.
+func watchPulls(t *testing.T, nc *nats.Conn, stream string) *nats.Subscription {
 	t.Helper()
-	pulls, err := nc.SubscribeSync("$JS.API.CONSUMER.MSG.NEXT.ORDERS.>")
+	pulls, err := nc.SubscribeSync(fmt.Sprintf("$JS.API.CONSUMER.MSG.NEXT.%s.>", stream))
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -4497,7 +4586,7 @@ func TestPullConsumerResourceCheckTrigger(t *testing.T) {
 			t.Fatalf("Unexpected error: %v", err)
 		}
 		watcher := dialInstance(t, inst)
-		pulls := watchPulls(t, watcher)
+		pulls := watchPulls(t, watcher, "ORDERS")
 		infoReqs := watchInfo(t, watcher)
 
 		closed := make(chan struct{})

@@ -106,7 +106,7 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 	c.stopAfter = max(consumeOpts.StopAfter, 0)
 	c.deliveredMessages = 0
 	// Preserve the resolved heartbeat when creating the pull consumer.
-	opts = append(opts, PullHeartbeat(consumeOpts.Heartbeat), consumeReconnectNotify(), noResourceCheck())
+	opts = append(opts, PullHeartbeat(consumeOpts.Heartbeat), consumeReconnectNotify(), orderedConsumerOpts())
 	// innerOpts returns the options for the inner pull subscription of the
 	// current serial. Lock should be held when calling it.
 	innerOpts := func() []PullConsumeOpt {
@@ -283,7 +283,7 @@ func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, er
 		PullHeartbeat(consumeOpts.Heartbeat),
 		WithMessagesErrOnMissingHeartbeat(true),
 		messagesReconnectNotify(),
-		noResourceCheck())
+		orderedConsumerOpts())
 	c.stopAfter = max(consumeOpts.StopAfter, 0)
 	c.deliveredMessages = 0
 	c.userErrHandler = consumeOpts.ErrHandler
@@ -691,12 +691,12 @@ func messagesReconnectNotify() PullMessagesOpt {
 	})
 }
 
-// noResourceCheck turns off the check for a missing consumer or stream on the
-// inner pull subscriptions, since the ordered consumer replaces its consumer
-// on its own.
-func noResourceCheck() pullOptFunc {
+// orderedConsumerOpts leaves missing-resource recovery to the ordered consumer,
+// which replaces its consumer instead of retrying pulls against the old one.
+func orderedConsumerOpts() pullOptFunc {
 	return pullOptFunc(func(opts *consumeOpts) error {
 		opts.noResourceCheck = true
+		opts.noPullRetry = true
 		return nil
 	})
 }
