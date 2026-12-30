@@ -1401,6 +1401,36 @@ func TestAddEndpoint_ReservedSubject(t *testing.T) {
 	})
 }
 
+func TestAddEndpointAfterStop(t *testing.T) {
+	withServer(t, func(t *testing.T, nc *nats.Conn) {
+		handler := micro.HandlerFunc(func(micro.Request) {})
+
+		srv, err := micro.AddService(nc, micro.Config{Name: "orders", Version: "0.1.0"})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		group := srv.AddGroup("g")
+		if err := srv.Stop(); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		if err := srv.AddEndpoint("foo", handler); err == nil {
+			t.Fatal("Expected error adding an endpoint to a stopped service")
+		}
+		if err := group.AddEndpoint("bar", handler); err == nil {
+			t.Fatal("Expected error adding a group endpoint to a stopped service")
+		}
+		if n := len(srv.Info().Endpoints); n != 0 {
+			t.Fatalf("Expected no endpoints; got: %d", n)
+		}
+		for _, subject := range []string{"foo", "g.bar"} {
+			if _, err := nc.Request(subject, nil, time.Second); !errors.Is(err, nats.ErrNoResponders) {
+				t.Fatalf("Expected error: %v; got: %v", nats.ErrNoResponders, err)
+			}
+		}
+	})
+}
+
 func TestAddEndpoint_Options(t *testing.T) {
 	withServer(t, func(t *testing.T, nc *nats.Conn) {
 		config := micro.Config{
