@@ -310,6 +310,9 @@ var (
 
 	// ErrServiceNameRequired is returned when attempting to generate control subject with ID but empty name
 	ErrServiceNameRequired = errors.New("service name is required to generate ID control subject")
+
+	// ErrServiceStopped is returned when adding an endpoint to a stopped service
+	ErrServiceStopped = errors.New("service is stopped")
 )
 
 func (s Verb) String() string {
@@ -497,6 +500,11 @@ func addEndpoint(s *service, name, subject string, handler Handler, metadata map
 	}
 
 	s.m.Lock()
+	defer s.m.Unlock()
+	if s.stopped {
+		// Stop will not run again, so nothing else would remove the subscription.
+		return errors.Join(ErrServiceStopped, sub.Unsubscribe())
+	}
 	endpoint.subscription = sub
 	s.endpoints = append(s.endpoints, endpoint)
 	endpoint.stats = EndpointStats{
@@ -504,7 +512,6 @@ func addEndpoint(s *service, name, subject string, handler Handler, metadata map
 		Subject:    subject,
 		QueueGroup: queueGroup,
 	}
-	s.m.Unlock()
 	return nil
 }
 
