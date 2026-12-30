@@ -5750,7 +5750,24 @@ func (nc *Conn) checkDrained(sub *Subscription) {
 
 	// This allows us to know that whatever we have in the client pending
 	// is correct and the server will not send additional information.
-	nc.Flush()
+	// If the flush fails while the connection is still open, the pending
+	// count is not authoritative yet: messages the server already sent may
+	// still be in the socket. Retrying the flush keeps the subscription
+	// alive until we know the pending count reflects everything sent, or
+	// the connection or subscription goes away.
+	for {
+		err := nc.Flush()
+		if err == nil || nc.IsClosed() {
+			break
+		}
+		sub.mu.Lock()
+		closed := sub.conn == nil || sub.closed
+		sub.mu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	sub.mu.Lock()
 	// For JS subscriptions, check if we are going to delete the
