@@ -141,6 +141,8 @@ type (
 		// noResourceCheck turns the check for a missing consumer or stream
 		// off, for the ordered consumer, which replaces its consumer itself.
 		noResourceCheck bool
+		// noPullRetry leaves 503 recovery to the ordered consumer.
+		noPullRetry bool
 	}
 
 	ConsumeErrHandlerFunc func(consumeCtx ConsumeContext, err error)
@@ -275,7 +277,9 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 			sub.hbMonitor.Stop()
 		}
 		userMsg, msgErr := checkMsg(msg)
-		if !errors.Is(msgErr, nats.ErrNoResponders) {
+		if errors.Is(msgErr, nats.ErrNoResponders) {
+			sub.noResponders.Add(1)
+		} else {
 			sub.activity.Add(1)
 			sub.noResponders.Store(0)
 			if !sub.reachedConsumer.Load() {
@@ -738,7 +742,9 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 				hbMonitor.Reset(2 * s.consumeOpts.Heartbeat)
 			}
 			userMsg, msgErr := checkMsg(msg)
-			if !errors.Is(msgErr, nats.ErrNoResponders) {
+			if errors.Is(msgErr, nats.ErrNoResponders) {
+				s.noResponders.Add(1)
+			} else {
 				s.activity.Add(1)
 				s.noResponders.Store(0)
 			}
@@ -821,7 +827,10 @@ func (s *pullSubscription) handleStatusMsg(msg *nats.Msg, msgErr error) (error, 
 			s.pending.msgCount = 0
 			s.pending.byteCount = 0
 		}
-		if errors.Is(msgErr, ErrConsumerLeadershipChanged) {
+		// Ordered consumers recreate the consumer themselves after a 503,
+		// rather than retrying pulls against the old consumer.
+		if errors.Is(msgErr, ErrConsumerLeadershipChanged) ||
+			errors.Is(msgErr, nats.ErrNoResponders) && !s.consumeOpts.noPullRetry {
 			s.pending.msgCount = 0
 			s.pending.byteCount = 0
 		}
@@ -855,7 +864,7 @@ func (s *pullSubscription) startResourceCheck() {
 	if s.consumeOpts.noResourceCheck || s.closed.Load() == 1 {
 		return
 	}
-	if s.noResponders.Add(1) < 2 {
+	if s.noResponders.Load() < 2 {
 		return
 	}
 	p := s.consumer
@@ -1269,6 +1278,19 @@ func (s *pullSubscription) pullMessages(subject string) {
 	for {
 		select {
 		case req := <-s.fetchNext:
+			// A 503 rejects the pull entirely. Retry without waiting for the
+			// heartbeat watchdog, but back off while the consumer is unavailable.
+			if retries := s.noResponders.Load(); retries > 0 && !s.consumeOpts.noPullRetry {
+				delay := min(100*time.Millisecond<<min(retries-1, 4), time.Second)
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-s.done:
+					timer.Stop()
+					s.cleanup()
+					return
+				}
+			}
 			if err := s.pull(req, subject); err != nil {
 				if errors.Is(err, ErrMsgIteratorClosed) {
 					s.cleanup()

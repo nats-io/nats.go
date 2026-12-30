@@ -420,6 +420,34 @@ func TestRetryWithBackoff(t *testing.T) {
 	}
 }
 
+func TestPullConsumerStopDuringNoRespondersBackoff(t *testing.T) {
+	sub := &pullSubscription{
+		done:        make(chan struct{}),
+		fetchNext:   make(chan *pullRequest),
+		consumeOpts: &consumeOpts{},
+	}
+	sub.noResponders.Store(16)
+	returned := make(chan struct{})
+	go func() {
+		sub.pullMessages("")
+		close(returned)
+	}()
+	select {
+	case sub.fetchNext <- &pullRequest{}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Pull worker did not receive the request")
+	}
+	close(sub.done)
+	select {
+	case <-returned:
+		if sub.closed.Load() != 1 {
+			t.Fatal("Stopped pull worker did not clean up")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Stop waited for the retry delay")
+	}
+}
+
 func TestPullConsumer_checkPendingAfterDone(t *testing.T) {
 	// Once the subscription is stopped or drained, pullMessages no longer
 	// reads fetchNext. Messages delivered while draining still call
