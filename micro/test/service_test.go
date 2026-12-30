@@ -2384,6 +2384,35 @@ func TestCustomQueueGroup(t *testing.T) {
 			},
 		},
 		{
+			name: "queue group disabled on service config with group name set",
+			endpointInit: func(t *testing.T, nc *nats.Conn) micro.Service {
+				srv, err := micro.AddService(nc, micro.Config{
+					Name:               "test_service",
+					Version:            "0.0.1",
+					QueueGroup:         "q-config",
+					QueueGroupDisabled: true,
+					Endpoint: &micro.EndpointConfig{
+						Subject: "foo",
+						Handler: micro.HandlerFunc(func(r micro.Request) {}),
+					},
+				})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+
+				err = srv.AddEndpoint("bar", micro.HandlerFunc(func(r micro.Request) {}))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+
+				return srv
+			},
+			expectedQueueGroups: map[string]string{
+				"default": "",
+				"bar":     "",
+			},
+		},
+		{
 			name: "empty queue group in option, inherit from parent",
 			endpointInit: func(t *testing.T, nc *nats.Conn) micro.Service {
 				srv, err := micro.AddService(nc, micro.Config{
