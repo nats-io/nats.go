@@ -579,3 +579,62 @@ func TestPushConsumerMessageWithStatusHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestPushConsumerConnectionClosed(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 5*time.Second)
+
+		stream, err := js.CreateStream(ctx, jetstream.StreamConfig{
+			Name:     "test-stream",
+			Subjects: []string{"test.>"},
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		consumer, err := stream.CreatePushConsumer(ctx, jetstream.ConsumerConfig{
+			DeliverSubject: nats.NewInbox(),
+			AckPolicy:      jetstream.AckExplicitPolicy,
+			IdleHeartbeat:  100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		errC := make(chan error, 10)
+		consumeCtx, err := consumer.Consume(func(msg jetstream.Msg) {
+		}, jetstream.ConsumeErrHandler(func(cc jetstream.ConsumeContext, err error) {
+			errC <- err
+		}))
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer consumeCtx.Stop()
+
+		time.Sleep(100 * time.Millisecond)
+		nc.Close()
+
+		select {
+		case err := <-errC:
+			if !errors.Is(err, jetstream.ErrConnectionClosed) {
+				t.Fatalf("Expected ErrConnectionClosed, got: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Consume did not return error after connection closed")
+		}
+
+		select {
+		case <-consumeCtx.Closed():
+		case <-time.After(3 * time.Second):
+			t.Fatal("Received error but Consume context was not closed")
+		}
+
+		// Wait past a couple of heartbeat intervals to make sure no
+		// ErrNoHeartbeat or duplicate error is reported after closing.
+		select {
+		case err := <-errC:
+			t.Fatalf("Unexpected error after connection closed: %v", err)
+		case <-time.After(500 * time.Millisecond):
+		}
+	})
+}

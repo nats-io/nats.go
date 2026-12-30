@@ -75,7 +75,7 @@ func (p *pushConsumer) Consume(handler MessageHandler, opts ...PushConsumeOpt) (
 		conn:              p.js.conn,
 		done:              make(chan struct{}, 1),
 		consumeOpts:       consumeOpts,
-		connStatusChanged: p.js.conn.StatusChanged(nats.CONNECTED, nats.RECONNECTING),
+		connStatusChanged: p.js.conn.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.CLOSED),
 		idleHeartbeat:     info.Config.IdleHeartbeat,
 	}
 
@@ -155,6 +155,13 @@ func (p *pushConsumer) Consume(handler MessageHandler, opts ...PushConsumeOpt) (
 						}
 					}
 					sub.Unlock()
+				}
+				if status == nats.CLOSED {
+					if sub.consumeOpts.ErrHandler != nil {
+						sub.consumeOpts.ErrHandler(sub, ErrConnectionClosed)
+					}
+					sub.Stop()
+					return
 				}
 			case err := <-sub.errs:
 				sub.Lock()
