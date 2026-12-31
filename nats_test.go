@@ -2856,3 +2856,61 @@ func TestParseInt64Overflow(t *testing.T) {
 		t.Errorf("MaxInt64: got %d, want %d", got, int64(math.MaxInt64))
 	}
 }
+
+func TestAsyncCallbacksPushAfterCloseIsDropped(t *testing.T) {
+	ach := &asyncCallbacksHandler{}
+	ach.cond = sync.NewCond(&ach.mu)
+	exited := make(chan struct{})
+	go func() {
+		ach.asyncCBDispatcher()
+		close(exited)
+	}()
+
+	var order []string
+	var orderMu sync.Mutex
+	record := func(name string) func() {
+		return func() {
+			orderMu.Lock()
+			order = append(order, name)
+			orderMu.Unlock()
+		}
+	}
+
+	ach.push(record("closed"))
+	ach.close()
+	ach.push(record("late"))
+	ach.close()
+
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatcher did not exit")
+	}
+
+	ach.mu.Lock()
+	head := ach.head
+	ach.mu.Unlock()
+	if head != nil {
+		t.Fatal("callbacks pushed after close are still queued behind the exit sentinel")
+	}
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	if len(order) != 1 || order[0] != "closed" {
+		t.Fatalf("expected only the callback pushed before close to run, got %v", order)
+	}
+}
+
+func TestRequestPublishErrorRemovesRespMapEntry(t *testing.T) {
+	nc := &Conn{Opts: GetDefaultOptions()}
+	nc.initNewResp()
+	nc.respMux = &Subscription{}
+	nc.status = CLOSED
+	for range 3 {
+		if _, err := nc.Request("foo", nil, time.Second); !errors.Is(err, ErrConnectionClosed) {
+			t.Fatalf("expected ErrConnectionClosed, got %v", err)
+		}
+	}
+	if n := len(nc.respMap); n != 0 {
+		t.Fatalf("respMap holds %d entries after failed requests", n)
+	}
+}

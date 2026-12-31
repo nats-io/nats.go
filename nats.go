@@ -297,6 +297,10 @@ type asyncCallbacksHandler struct {
 	cond *sync.Cond
 	head *asyncCB
 	tail *asyncCB
+	// closed is set once the exit sentinel is queued. Callbacks pushed
+	// after that would sit behind the sentinel and never run, so they
+	// are dropped instead, which also keeps ClosedCB the last callback.
+	closed bool
 }
 
 // Option is a function on the options for a connection.
@@ -3916,6 +3920,10 @@ func (ac *asyncCallbacksHandler) pushOrClose(f func(), close bool) {
 	if !close && f == nil {
 		panic("pushing a nil callback")
 	}
+	if ac.closed {
+		return
+	}
+	ac.closed = close
 	cb := &asyncCB{f: f}
 	if ac.tail != nil {
 		ac.tail.next = cb
