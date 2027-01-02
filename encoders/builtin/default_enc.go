@@ -117,7 +117,13 @@ func (je *DefaultEncoder) Decode(subject string, data []byte, vPtr any) error {
 		*arg = b
 		return nil
 	default:
-		vt := reflect.TypeOf(arg).Elem()
+		vt := reflect.TypeOf(arg)
+		if vt == nil {
+			return fmt.Errorf("nats: Default Encoder can't decode to nil")
+		}
+		if vt.Kind() == reflect.Ptr {
+			vt = vt.Elem()
+		}
 		return fmt.Errorf("nats: Default Encoder can't decode to type %s", vt)
 	}
 }
