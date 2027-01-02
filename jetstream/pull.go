@@ -578,7 +578,11 @@ func (p *pullConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, error
 	p.Lock()
 	subject := p.js.apiSubject(fmt.Sprintf(apiRequestNextT, p.stream, p.name))
 
-	msgs := make(chan *nats.Msg, consumeOpts.MaxMessages)
+	// While Next is not called, each active pull request can add up to
+	// Expires/Heartbeat heartbeats. Without room for all, messages are dropped.
+	activePulls := consumeOpts.MaxMessages/max(consumeOpts.MaxMessages-consumeOpts.ThresholdMessages+1, 1) + 1
+	heartbeats := activePulls * int(consumeOpts.Expires/consumeOpts.Heartbeat)
+	msgs := make(chan *nats.Msg, consumeOpts.MaxMessages+heartbeats)
 
 	consumeID := nuid.Next()
 	sub := &pullSubscription{
