@@ -48,7 +48,7 @@ func (je *JsonEncoder) Decode(subject string, data []byte, vPtr any) (err error)
 		// This allows someone to send a struct but receive as a plain string
 		// This cast should be efficient for Go 1.3 and beyond.
 		str := string(data)
-		if strings.HasPrefix(str, `"`) && strings.HasSuffix(str, `"`) {
+		if len(str) >= 2 && strings.HasPrefix(str, `"`) && strings.HasSuffix(str, `"`) {
 			*arg = str[1 : len(str)-1]
 		} else {
 			*arg = str
