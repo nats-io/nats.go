@@ -4412,6 +4412,65 @@ func TestOrderedConsumerMissingResource(t *testing.T) {
 	}
 }
 
+// TestPullConsumerMessagesHeartbeatsInBuffer checks that heartbeats received
+// while Next is not called leave room in the buffer for the next messages.
+func TestPullConsumerMessagesHeartbeatsInBuffer(t *testing.T) {
+	for _, maxMessages := range []int{1, 4} {
+		t.Run(fmt.Sprintf("max messages %d", maxMessages), func(t *testing.T) {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}}); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				c, err := js.CreateConsumer(ctx, "foo", jetstream.ConsumerConfig{Durable: "c", AckPolicy: jetstream.AckNonePolicy})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				it, err := c.Messages(
+					jetstream.PullMaxMessages(maxMessages),
+					jetstream.PullThresholdMessages(maxMessages),
+					jetstream.PullExpiry(2*time.Second),
+					jetstream.PullHeartbeat(500*time.Millisecond),
+				)
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				defer it.Stop()
+
+				// Each message read leads to one more pull request.
+				for range maxMessages - 1 {
+					if _, err := js.Publish(ctx, "FOO", []byte("msg")); err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+					if _, err := it.Next(); err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+				}
+				if _, err := it.Next(jetstream.NextMaxWait(200 * time.Millisecond)); !errors.Is(err, nats.ErrTimeout) {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+
+				time.Sleep(1200 * time.Millisecond)
+				for _, data := range []string{"first", "second"} {
+					if _, err := js.Publish(ctx, "FOO", []byte(data)); err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+				}
+				time.Sleep(100 * time.Millisecond) // they arrive before Next makes room
+				for _, data := range []string{"first", "second"} {
+					msg, err := it.Next(jetstream.NextMaxWait(400 * time.Millisecond))
+					if err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+					if string(msg.Data()) != data {
+						t.Fatalf("Expected message %q, got %q", data, msg.Data())
+					}
+				}
+			})
+		})
+	}
+}
+
 // watchPulls subscribes to the pull requests of stream ORDERS.
 func watchPulls(t *testing.T, nc *nats.Conn) *nats.Subscription {
 	t.Helper()
