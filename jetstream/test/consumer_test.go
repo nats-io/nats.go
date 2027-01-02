@@ -1113,12 +1113,14 @@ func TestConsumerPrioritized(t *testing.T) {
 			wg := sync.WaitGroup{}
 			wg.Add(100)
 			errs := make(chan error, 100)
+			// The first pull request covers all messages: while the higher priority
+			// has none active, the lower one gets messages.
 			cc1, err := cons1.Consume(func(m jetstream.Msg) {
 				if err := m.Ack(); err != nil {
 					errs <- fmt.Errorf("Failed to ack message: %v", err)
 				}
 				wg.Done()
-			}, jetstream.PullPriorityGroup("A"), jetstream.PullPrioritized(0), jetstream.PullMaxMessages(10))
+			}, jetstream.PullPriorityGroup("A"), jetstream.PullPrioritized(0), jetstream.PullMaxMessages(100))
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
@@ -1261,7 +1263,9 @@ func TestConsumerPrioritized(t *testing.T) {
 			wg := sync.WaitGroup{}
 			wg.Add(100)
 			errs := make(chan error, 100)
-			msgs1, err := cons1.Messages(jetstream.PullPriorityGroup("A"), jetstream.PullPrioritized(0), jetstream.PullMaxMessages(10))
+			// The first pull request covers all messages: while the higher priority
+			// has none active, the lower one gets messages.
+			msgs1, err := cons1.Messages(jetstream.PullPriorityGroup("A"), jetstream.PullPrioritized(0), jetstream.PullMaxMessages(100))
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
