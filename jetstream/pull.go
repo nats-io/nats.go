@@ -362,6 +362,12 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 	}(sub.id))
 
 	sub.Lock()
+	// When the connection is already down at this point, the CONNECTED
+	// status that follows the outage is the first status event this
+	// subscription receives. Remember the actual state so it is treated as
+	// a reconnect and the initial pull, which cannot be sent while the
+	// connection is reconnecting, is issued again.
+	isConnected := p.js.conn.IsConnected()
 	// initial pull
 	sub.resetPendingMsgs()
 	if err := sub.pull(&pullRequest{
@@ -380,7 +386,6 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 	sub.Unlock()
 
 	go func() {
-		isConnected := true
 		for {
 			if sub.closed.Load() == 1 {
 				return
@@ -622,8 +627,10 @@ func (p *pullConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, error
 		// between two Next calls (for example when Next is driven with a
 		// short NextMaxWait) must still reset the pull request accounting,
 		// otherwise no new pull request is ever sent and the iterator goes
-		// silent on a healthy connection.
-		isConnected := true
+		// silent on a healthy connection. Start from the actual connection
+		// state, so a subscription created while the connection is down
+		// treats the next CONNECTED as a reconnect and pulls again.
+		isConnected := p.js.conn.IsConnected()
 		for {
 			select {
 			case status, ok := <-sub.connStatusChanged:
