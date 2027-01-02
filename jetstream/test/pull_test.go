@@ -4791,3 +4791,130 @@ func TestPullConsumerEmptyMessageWithStatusHeader(t *testing.T) {
 		})
 	}
 }
+
+// TestPullConsumerPullWhenStartedWhileDisconnected checks that a pull request
+// made while the connection is down and ReconnectBufSize is disabled, so the
+// request cannot be buffered, is sent again after the reconnect for both
+// Consume and Messages.
+func TestPullConsumerPullWhenStartedWhileDisconnected(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		start func(t *testing.T, c jetstream.Consumer) (func() (jetstream.Msg, error), func())
+	}{
+		{
+			name: "Messages",
+			start: func(t *testing.T, c jetstream.Consumer) (func() (jetstream.Msg, error), func()) {
+				it, err := c.Messages(jetstream.PullExpiry(2*time.Second), jetstream.PullHeartbeat(time.Second))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				return func() (jetstream.Msg, error) {
+					return it.Next(jetstream.NextMaxWait(500 * time.Millisecond))
+				}, it.Stop
+			},
+		},
+		{
+			name: "Consume",
+			start: func(t *testing.T, c jetstream.Consumer) (func() (jetstream.Msg, error), func()) {
+				msgs := make(chan jetstream.Msg, 1)
+				cc, err := c.Consume(func(msg jetstream.Msg) {
+					select {
+					case msgs <- msg:
+					default:
+					}
+				})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				return func() (jetstream.Msg, error) {
+					select {
+					case msg := <-msgs:
+						return msg, nil
+					case <-time.After(500 * time.Millisecond):
+						return nil, nats.ErrTimeout
+					}
+				}, cc.Stop
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newTester(t)
+			inst := c.CreateServer(t, true)
+			t.Cleanup(func() { inst.Destroy(t) })
+
+			ready := make(chan struct{})
+			nc := dialInstance(t, inst,
+				nats.ReconnectBufSize(-1),
+				nats.CustomReconnectDelay(func(int) time.Duration {
+					<-ready
+					return 0
+				}),
+			)
+			js := newJetStream(t, nc)
+			ctx := newTesterCtx(t, 10*time.Second)
+			stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			consumer, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+				Durable:   "worker",
+				AckPolicy: jetstream.AckExplicitPolicy,
+			})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if _, err := js.Publish(ctx, "FOO", []byte("order 1")); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			// Stop the server and hold the client disconnected.
+			inst.StopServer(t, inst.Servers[0])
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				if nc.IsConnected() {
+					return errors.New("connection is still connected")
+				}
+				return nil
+			})
+
+			// Start consuming while the connection is down. The pull request
+			// cannot be sent and is not buffered. For Messages the initial
+			// pull is issued by Next, so ask once now and ignore the timeout.
+			next, stop := test.start(t, consumer)
+			defer stop()
+			if _, err := next(); !errors.Is(err, nats.ErrTimeout) {
+				t.Fatalf("Expected timeout while disconnected; got: %v", err)
+			}
+
+			// Let the client reconnect and expect a new pull request to be
+			// sent, so the waiting message is delivered without waiting for
+			// the heartbeat watchdog.
+			inst.StartServer(t, inst.Servers[0])
+			close(ready)
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				if !nc.IsConnected() {
+					return errors.New("connection is not reconnected")
+				}
+				return nil
+			})
+
+			var msg jetstream.Msg
+			checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+				var err error
+				msg, err = next()
+				if errors.Is(err, nats.ErrTimeout) {
+					return err
+				}
+				if err != nil {
+					return err
+				}
+				return nil
+			})
+			if got := string(msg.Data()); got != "order 1" {
+				t.Fatalf("Expected message %q; got %q", "order 1", got)
+			}
+			if err := msg.Ack(); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+		})
+	}
+}
