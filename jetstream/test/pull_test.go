@@ -4412,6 +4412,62 @@ func TestOrderedConsumerMissingResource(t *testing.T) {
 	}
 }
 
+// TestPullConsumerStartWhileDisconnected starts consuming while the connection
+// is down and the pull request cannot be buffered.
+func TestPullConsumerStartWhileDisconnected(t *testing.T) {
+	for _, mode := range []string{"Consume", "Messages"} {
+		t.Run(mode, func(t *testing.T) {
+			inst := newTester(t).CreateServer(t, true)
+			t.Cleanup(func() { inst.Destroy(t) })
+			nc := dialInstance(t, inst, nats.ReconnectWait(50*time.Millisecond), nats.ReconnectBufSize(-1))
+			js := newJetStream(t, nc)
+			ctx := newTesterCtx(t, 20*time.Second)
+			if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}}); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c, err := js.CreateConsumer(ctx, "foo", jetstream.ConsumerConfig{Durable: "c"})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if _, err := js.Publish(ctx, "FOO", []byte("msg")); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			status := nc.StatusChanged(nats.RECONNECTING)
+			inst.StopServer(t, inst.Servers[0])
+			<-status
+
+			received := make(chan struct{}, 1)
+			if mode == "Consume" {
+				cc, err := c.Consume(func(jetstream.Msg) { received <- struct{}{} })
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				defer cc.Stop()
+			} else {
+				it, err := c.Messages()
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				defer it.Stop()
+				go func() {
+					if _, err := it.Next(); err == nil {
+						received <- struct{}{}
+					}
+				}()
+			}
+			time.Sleep(100 * time.Millisecond) // the pull request fails
+
+			inst.StartServer(t, inst.Servers[0])
+			select {
+			case <-received:
+			case <-time.After(10 * time.Second):
+				t.Fatal("No message after the reconnect")
+			}
+		})
+	}
+}
+
 // watchPulls subscribes to the pull requests of stream ORDERS.
 func watchPulls(t *testing.T, nc *nats.Conn) *nats.Subscription {
 	t.Helper()

@@ -171,6 +171,9 @@ type (
 		activity atomic.Uint64
 		// noResponders counts 503s in a row: any other message resets it.
 		noResponders atomic.Uint32
+		// unsent stays set if a pull request could not be sent: the reconnect
+		// then sends a new one.
+		unsent atomic.Bool
 	}
 
 	pendingMsgs struct {
@@ -398,7 +401,7 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 					isConnected = false
 				case nats.CONNECTED:
 					sub.Lock()
-					if !isConnected {
+					if sub.unsent.Swap(false) || !isConnected {
 						isConnected = true
 						if sub.consumeOpts.notifyOnReconnect {
 							sub.errs <- errConnected
@@ -639,7 +642,7 @@ func (p *pullConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, error
 						return
 					}
 				case nats.CONNECTED:
-					if isConnected {
+					if !sub.unsent.Swap(false) && isConnected {
 						continue
 					}
 					isConnected = true
@@ -1357,9 +1360,12 @@ func (s *pullSubscription) pull(req *pullRequest, subject string) error {
 	}
 	reply := s.subscription.Subject
 
+	// Set before sending, as the connection may be back right after a failure.
+	s.unsent.Store(true)
 	if err := s.consumer.js.conn.PublishRequest(subject, reply, reqJSON); err != nil {
 		return err
 	}
+	s.unsent.Store(false)
 	return nil
 }
 
